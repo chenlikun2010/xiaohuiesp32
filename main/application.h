@@ -91,6 +91,8 @@ public:
     void NotifyPhotoUploadDone(uint32_t generation, const std::string& result);
     void NotifyPhotoTfDone(uint32_t generation, bool success);
     void NotifyPhotoTfUnavailable(uint32_t generation);
+    /** Start the wait music right after capture, before TF probe / cloud upload. */
+    void NotifyPhotoCaptured(uint32_t generation);
     bool HasActivePhotoJob();
     void CheckAndResetMicrophone(const Timer_Task& task);
     void SendNotifyMessage(const std::string& text, bool interrupt) ;
@@ -226,6 +228,8 @@ private:
     // stops speaking. It is never started for wake/TTS/other prompts.
     std::atomic<bool> wait_cue_active_{false};
     std::atomic<int64_t> wait_cue_until_us_{0};
+    std::atomic<bool> photo_answer_pending_{false};
+    std::atomic<bool> drop_tts_segment_{false};
     int  idle_sleep_count_ = 0;// 记录Idle状态的持续时间
     // 用户刚唤醒后的这段时间里，连不上服务器也不许回到待机时钟和浅睡。
     int64_t user_wake_guard_until_us_ = 0;

@@ -14,6 +14,9 @@ struct AudioStreamPacket {
     // Pre-roll frames were captured before the local wake ack started; they
     // must bypass the ack's uplink mute or the user's first words are lost.
     bool pre_roll = false;
+    // Local prompts (wake ack, wait music) must not count toward the long
+    // playback/deep rebuffer heuristic used for news and songs.
+    bool local = false;
     std::vector<uint8_t> payload;
 };
 

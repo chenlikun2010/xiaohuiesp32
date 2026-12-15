@@ -619,12 +619,14 @@ void AudioService::AudioOutputTask() {
         {
             std::lock_guard<std::mutex> queue_lock(audio_queue_mutex_);
             const int64_t now_us = esp_timer_get_time();
-            if (long_playback_last_us_ != 0 &&
-                now_us - long_playback_last_us_ > LONG_PLAYBACK_RESET_GAP_MS * 1000LL) {
-                long_playback_ms_ = 0;
+            if (!task->local) {
+                if (long_playback_last_us_ != 0 &&
+                    now_us - long_playback_last_us_ > LONG_PLAYBACK_RESET_GAP_MS * 1000LL) {
+                    long_playback_ms_ = 0;
+                }
+                long_playback_last_us_ = now_us;
+                long_playback_ms_ += chunk_ms;
             }
-            long_playback_last_us_ = now_us;
-            long_playback_ms_ += chunk_ms;
             drained = playback_stream_ended_ && PlaybackIdleLocked();
             if (drained) {
                 playback_started_ = false;
@@ -693,6 +695,7 @@ void AudioService::OpusCodecTask() {
             task->type = kAudioTaskTypeDecodeToPlaybackQueue;
             task->timestamp = packet->timestamp;
             task->generation = generation;
+            task->local = packet->local;
 
             SetDecodeSampleRate(packet->sample_rate, packet->frame_duration);
             if (opus_decoder_->Decode(std::move(packet->payload), task->pcm)) {
@@ -847,6 +850,7 @@ bool AudioService::PushPacketToDecodeQueue(std::unique_ptr<AudioStreamPacket> pa
         }
         last_arrival_us = now_us;
     }
+    packet->local = local;
 
     std::unique_lock<std::mutex> lock(audio_queue_mutex_);
     if (opus_psram_buffer_ != nullptr && opus_packet_meta_ != nullptr) {
@@ -875,6 +879,7 @@ bool AudioService::PushPacketToDecodeQueue(std::unique_ptr<AudioStreamPacket> pa
         meta.sample_rate = packet->sample_rate;
         meta.frame_duration = packet->frame_duration;
         meta.timestamp = packet->timestamp;
+        meta.local = local;
 
         const size_t first = std::min(length, kOpusPsramCapacity - opus_write_offset_);
         std::memcpy(opus_psram_buffer_ + opus_write_offset_, packet->payload.data(), first);
@@ -1001,6 +1006,7 @@ void AudioService::AbortPlayback() {
             silence->type = kAudioTaskTypeDecodeToPlaybackQueue;
             silence->pcm.assign(AUDIO_CODEC_DMA_DESC_NUM * AUDIO_CODEC_DMA_FRAME_NUM, 0);
             silence->generation = playback_generation_;
+            silence->local = true;
             audio_playback_queue_.push_back(std::move(silence));
         }
         audio_queue_cv_.notify_all();
@@ -1094,6 +1100,7 @@ std::unique_ptr<AudioStreamPacket> AudioService::PopOpusPacketLocked() {
     packet->sample_rate = meta.sample_rate;
     packet->frame_duration = meta.frame_duration;
     packet->timestamp = meta.timestamp;
+    packet->local = meta.local;
     packet->payload.resize(meta.length);
 
     const size_t first = std::min<size_t>(meta.length, kOpusPsramCapacity - meta.offset);
@@ -1622,6 +1629,11 @@ bool AudioService::IsIdle() {
 bool AudioService::IsPlaybackIdle() {
     std::lock_guard<std::mutex> lock(audio_queue_mutex_);
     return PlaybackIdleLocked();
+}
+
+bool AudioService::IsPlaybackStreamEnded() {
+    std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+    return playback_stream_ended_;
 }
 
 void AudioService::SealOutput() {

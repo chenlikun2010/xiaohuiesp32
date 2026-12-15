@@ -107,9 +107,8 @@ static std::string StripLocalAckPrefix(const std::string& text) {
             continue;
         }
         size_t after = len;
-        if (after < rest.size() && sep_len(rest, after) == 0) {
-            continue;
-        }
+        // 云端 ASR 可能把本地「在的」和指令直接粘在一起（如“在的拍照”），
+        // 唤醒保护窗口内也剥掉前缀，避免显示/识别成带「在的」的指令。
         while (after < rest.size()) {
             const size_t n = sep_len(rest, after);
             if (n == 0) {
@@ -860,14 +859,13 @@ void Application::Start() {
         Schedule([this, was_waiting]() {
             if (wait_cue_active_.load(std::memory_order_relaxed)) {
                 const int64_t now_us = esp_timer_get_time();
-                if (tts_stream_active_.load(std::memory_order_relaxed) ||
-                    device_state_ == kDeviceStateSpeaking ||
-                    now_us >= wait_cue_until_us_.load(std::memory_order_relaxed)) {
+                if (now_us >= wait_cue_until_us_.load(std::memory_order_relaxed)) {
                     wait_cue_active_.store(false, std::memory_order_relaxed);
                     wait_cue_until_us_.store(0, std::memory_order_relaxed);
                     ESP_LOGI(TAG, "Wait cue finished");
                 } else {
-                    // 等待音乐只播一遍太短；云端还没回 TTS 就接着循环。
+                    // 拍照等待期间云端旧 TTS 流可能还标记为 active，不能因此
+                    // 提前结束等待音乐；由 StopWaitCue / 回复音频到来或超时停止。
                     ESP_LOGI(TAG, "Wait cue loop");
                     audio_service_.PlaySound(Lang::Sounds::OGG_WAIT_MUSIC, 20);
                 }
@@ -915,6 +913,10 @@ void Application::Start() {
     // Initialize board peripherals that should start only after Wi-Fi is ready.
     board.AfterNetworkReady();
 
+    // Probe TF once at boot while the camera is still suspended, so photo jobs
+    // do not pay the camera suspend/resume + mount cost on the critical path.
+    board.ProbeTfCard();
+
     // Check for new firmware version or get the MQTT broker address
     Ota ota;
     CheckNewVersion(ota);
@@ -961,6 +963,11 @@ void Application::Start() {
         if (aborted_.load()) {
             return;
         }
+        // 被判定为重复唤醒应答的 TTS 整段丢到 tts stop，不能超时后
+        // 只播出后半段。
+        if (drop_tts_segment_.load(std::memory_order_relaxed)) {
+            return;
+        }
         // 本地刚播完「在的」：云端随后补发的同一段唤醒应答整段丢掉，
         // 否则用户会听到本地+云端两次回复。真正的 STT 会提前清掉这个窗口。
         if (esp_timer_get_time() < drop_tts_until_us_.load()) {
@@ -972,6 +979,35 @@ void Application::Start() {
         // the next STT shows text but no audio.
         if (esp_timer_get_time() < suppress_tts_until_us_.load()) {
             return;
+        }
+        const bool photo_answer =
+            photo_answer_pending_.exchange(false, std::memory_order_relaxed);
+        if (wait_cue_active_.load(std::memory_order_relaxed)) {
+            if (!photo_answer) {
+                // 拍照等待音乐期间，工具结果之前的云端残留音频直接丢掉，
+                // 不能排到等待音乐后面，也不能把音乐提前截断。
+                return;
+            }
+            // 拍照结果后的第一包回复音频：停止等待音乐，重新建立带正常
+            // 缓冲的播放流，避免沿用被 AbortPlayback 截断的流导致逐包卡顿。
+            StopWaitCue("photo answer audio");
+            audio_service_.ResetDecoder();
+            audio_service_.BeginPlaybackStream(DEFAULT_PLAYBACK_STARTUP_BUFFER_MS);
+            tts_stream_active_.store(true, std::memory_order_relaxed);
+            last_downlink_us_.store(esp_timer_get_time());
+            Schedule([this]() {
+                CancelPendingIdle();
+                if (device_state_ == kDeviceStateIdle || device_state_ == kDeviceStateListening) {
+                    SetDeviceState(kDeviceStateSpeaking);
+                }
+            });
+        } else if (photo_answer && tts_stream_active_.load(std::memory_order_relaxed) &&
+                   audio_service_.IsPlaybackStreamEnded()) {
+            // 等待音乐已经结束，但云端 TTS 流仍开着且没有新的 tts start：
+            // 重新按正常启动缓冲起播，修复逐 60ms 包立即播放的卡顿。
+            audio_service_.ResetDecoder();
+            audio_service_.BeginPlaybackStream(DEFAULT_PLAYBACK_STARTUP_BUFFER_MS);
+            last_downlink_us_.store(esp_timer_get_time());
         }
         const bool in_tts = tts_stream_active_.load() || device_state_ == kDeviceStateSpeaking;
         const bool follow_on = esp_timer_get_time() < accept_downlink_until_us_.load();
@@ -1060,6 +1096,9 @@ void Application::Start() {
                 if (now_tts < drop_tts_until_us_.load() ||
                     (ack_text_owner_.load() && now_tts < local_ack_guard_until_us_.load())) {
                     drop_tts_until_us_.store(now_tts + 5LL * 1000 * 1000);
+                    // 整段丢弃到 tts stop，不能只按 5 秒窗口丢，否则长一点的
+                    // 云端应答会在中途恢复播放，听起来像丢了一半语音。
+                    drop_tts_segment_.store(true, std::memory_order_relaxed);
                     ESP_LOGI(TAG, "Drop duplicate cloud wake ack TTS");
                     return;
                 }
@@ -1067,6 +1106,7 @@ void Application::Start() {
                     ESP_LOGW(TAG, "Ignore stale TTS start after photo cancel");
                     return;
                 }
+                drop_tts_segment_.store(false, std::memory_order_relaxed);
                 // Real TTS is here; stop the local wait cue so it cannot overlap.
                 const bool had_wait_cue = wait_cue_active_.load(std::memory_order_relaxed);
                 if (had_wait_cue) {
@@ -1110,8 +1150,10 @@ void Application::Start() {
                     }
                 });
             } else if (strcmp(state->valuestring, "stop") == 0) {
-                // 被丢弃的云端唤醒应答，不要让它触发 playing/listening 状态切换。
-                if (esp_timer_get_time() < drop_tts_until_us_.load()) {
+                // 被丢弃的云端唤醒应答，整段丢弃到 tts stop，且不触发
+                // playing/listening 状态切换。
+                if (drop_tts_segment_.exchange(false, std::memory_order_relaxed) ||
+                    esp_timer_get_time() < drop_tts_until_us_.load()) {
                     drop_tts_until_us_.store(0);
                     ESP_LOGI(TAG, "Cloud wake ack TTS segment dropped");
                     return;
@@ -1155,6 +1197,11 @@ void Application::Start() {
                 auto text = cJSON_GetObjectItem(root, "text");
                 if (cJSON_IsString(text)) {
                     const std::string sentence = text->valuestring;
+                    if (drop_tts_segment_.load(std::memory_order_relaxed)) {
+                        ESP_LOGI(TAG, "Drop text of duplicate cloud wake ack TTS: %s",
+                                 sentence.c_str());
+                        return;
+                    }
                     // 云端偶尔把唤醒词本身当 TTS 文本/字幕下发，不要覆盖“在的”。
                     if (IsWakeWordOnlyEcho(sentence)) {
                         ESP_LOGI(TAG, "Ignore wake-word TTS text: %s", sentence.c_str());
@@ -1679,6 +1726,7 @@ bool Application::StartPhotoJob(int mcp_id, const std::string& question, PhotoRe
     }
     auto job = std::make_shared<PhotoJob>();
     job->generation = ++photo_generation_;
+    photo_answer_pending_.store(false, std::memory_order_relaxed);
     job->mcp_id = mcp_id;
     job->question = question;
     job->reply = std::move(reply);
@@ -1713,6 +1761,7 @@ bool Application::CancelPhotoJob(const char* reason) {
         job->cancelled.store(true);
         photo_job_.reset();
         ++photo_generation_;
+        photo_answer_pending_.store(false, std::memory_order_relaxed);
     }
 
     // Invalidate queued TF writes and make the display clear immediately.
@@ -1741,6 +1790,25 @@ void Application::NotifyPhotoTfDone(uint32_t generation, bool success) {
 void Application::NotifyPhotoTfUnavailable(uint32_t generation) {
     Schedule([this, generation]() {
         OnPhotoTfUnavailable(generation);
+    });
+}
+
+void Application::NotifyPhotoCaptured(uint32_t generation) {
+    Schedule([this, generation]() {
+        {
+            std::lock_guard<std::mutex> lock(photo_mutex_);
+            if (!photo_job_ || photo_job_->generation != generation ||
+                photo_job_->cancelled.load()) {
+                return;
+            }
+        }
+        // 抓拍完成后立即开始等待音乐，不把 TF 探测和云端上传的等待留给用户。
+        wait_cue_active_.store(true, std::memory_order_relaxed);
+        wait_cue_until_us_.store(esp_timer_get_time() + 20000LL * 1000,
+                                 std::memory_order_relaxed);
+        ESP_LOGI(TAG, "Photo captured: play wait music");
+        audio_service_.AbortPlayback();
+        audio_service_.PlaySound(Lang::Sounds::OGG_WAIT_MUSIC, 20);
     });
 }
 
@@ -1774,6 +1842,7 @@ void Application::OnPhotoUploadDone(uint32_t generation, const std::string& resu
         }
     }
     if (send_reply && reply) {
+        photo_answer_pending_.store(true, std::memory_order_relaxed);
         reply(mcp_id, result);
     }
     if (released) {
@@ -1817,12 +1886,7 @@ void Application::OnPhotoTfUnavailable(uint32_t generation) {
             released = true;
         }
     }
-    // TF 卡不可用时不显示文字、不播缺卡语音；用等待音乐覆盖云端处理时间。
-    wait_cue_active_.store(true, std::memory_order_relaxed);
-    wait_cue_until_us_.store(esp_timer_get_time() + 15000LL * 1000, std::memory_order_relaxed);
-    ESP_LOGI(TAG, "TF unavailable: play wait music");
-    audio_service_.AbortPlayback();
-    audio_service_.PlaySound(Lang::Sounds::OGG_WAIT_MUSIC, 20);
+    // 等待音乐已在抓拍完成时启动；这里只记录 TF 状态，不重复打断播放。
     ESP_LOGW(TAG, "TF card unavailable for photo generation=%u, continue cloud",
              (unsigned)generation);
     if (released) {
@@ -1893,6 +1957,9 @@ void Application::RunPhotoJob(Application* app, std::shared_ptr<PhotoJob> job) {
         app->NotifyPhotoTfDone(generation, false);
         return;
     }
+
+    // 抓拍成功后立即进入等待音乐状态，覆盖 TF 探测和云端识别的等待时间。
+    app->NotifyPhotoCaptured(generation);
 
     // TF is optional: probe once, queue the same JPEG. The TF worker owns
     // SPI/shared pins and never touches the camera.

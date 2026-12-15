@@ -95,6 +95,7 @@ struct AudioTask {
     uint32_t timestamp;
     uint32_t generation = 0;
     bool pre_roll = false;
+    bool local = false;
 };
 
 struct DebugStatistics {
@@ -185,6 +186,8 @@ public:
     void ResetDecoder();
     /** True when TTS/output queues are empty (encode/mic queues may still be busy). */
     bool IsPlaybackIdle();
+    /** True after AbortPlayback/EndPlaybackStream until BeginPlaybackStream again. */
+    bool IsPlaybackStreamEnded();
     bool IsLongPlaybackArmed() const { return esp_timer_get_time() < long_playback_armed_until_us_; }
     /** 本段播放已经送进喇叭的毫秒数。字幕用它跟上声音。 */
     uint32_t PlaybackOutputMs() const { return playback_output_ms_.load(std::memory_order_relaxed); }
@@ -234,6 +237,7 @@ private:
         int sample_rate;
         int frame_duration;
         uint32_t timestamp;
+        bool local;
     };
     static constexpr size_t kOpusPsramCapacity = 512 * 1024;
     static constexpr size_t kOpusMetaCapacity = 4096;

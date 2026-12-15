@@ -3421,8 +3421,9 @@ private:
            return true;
        }
        tf_card_available_.store(0);
-       // Do not pause mic/AFE every photo when no card is inserted; retry after 60s.
-       tf_probe_retry_us_.store(now + 60LL * 1000 * 1000);
+       // Boot probes once; when no card is present, keep the result cached for
+       // a long time so photos never pay camera suspend/resume + mount latency.
+       tf_probe_retry_us_.store(now + 30LL * 60 * 1000 * 1000);
        ESP_LOGW(TAG, "TF card probe failed (%s), cloud upload continues", esp_err_to_name(err));
        return false;
    }
