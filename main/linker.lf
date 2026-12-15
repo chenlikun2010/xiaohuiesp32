@@ -1,0 +1,6 @@
+# 软件 JPEG 编码器的哈夫曼表（约 7KB .bss）只在拍照编码时用，放 PSRAM。
+[mapping:camera_jpge_extram]
+archive: libespressif__esp32-camera.a
+entries:
+    if SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY = y:
+        jpge (extram_bss)

@@ -1,0 +1,11 @@
+# ESP-IDF Partition Table
+# Name,   Type, SubType, Offset,  Size, Flags
+nvs,      data, nvs,     0x9000,    0x4000,
+otadata,  data, ota,     0xd000,    0x2000,
+phy_init, data, phy,     0xf000,    0x1000,
+# 崩溃现场：待机时 USB 断开看不到崩溃打印，下次开机再读出来。
+coredump, data, coredump,0x10000,   0x40000,
+ota_0,    app,  ota_0,   0x100000,  6M,
+ota_1,    app,  ota_1,   0x700000,  6M,
+# 命令词模型约 2.6MB。放在 flash 末尾，ota_0/ota_1 偏移保持不变。
+model,    data, spiffs,  0xD00000,  0x300000,

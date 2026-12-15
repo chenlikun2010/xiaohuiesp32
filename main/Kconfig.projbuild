@@ -1,0 +1,391 @@
+menu "Xiaozhi Assistant"
+
+config OTA_URL
+    string "Default OTA URL"
+    # default "https://api.tenclass.net/xiaozhi/ota/"
+    default "https://xiaohui.xueai.com.cn/xiaozhi/ota/"
+    help
+        The application will access this URL to check for new firmwares and server address.
+
+config USER_SERVICE_URL
+    string "User HTTP service base URL"
+    default "https://xiaohui.xueai.com.cn"
+    help
+        设备状态上报 / 提醒任务查询等 HTTP 服务的基础地址（http_new.cc 使用）
+
+choice
+    prompt "Default Language"
+    default LANGUAGE_ZH_CN
+    help
+        Select device display language
+
+    config LANGUAGE_ZH_CN
+        bool "Chinese"
+    config LANGUAGE_ZH_TW
+        bool "Chinese Traditional"
+    config LANGUAGE_EN_US
+        bool "English"
+    config LANGUAGE_JA_JP
+        bool "Japanese"
+    config LANGUAGE_KO_KR
+        bool "Korean"
+    config LANGUAGE_VI_VN
+        bool "Vietnamese"
+    config LANGUAGE_TH_TH
+        bool "Thai"
+    config LANGUAGE_DE_DE
+        bool "German"
+    config LANGUAGE_FR_FR
+        bool "French"
+    config LANGUAGE_ES_ES
+        bool "Spanish"
+    config LANGUAGE_IT_IT
+        bool "Italian"
+    config LANGUAGE_RU_RU
+        bool "Russian"
+    config LANGUAGE_AR_SA
+        bool "Arabic"
+    config LANGUAGE_HI_IN
+        bool "Hindi"
+    config LANGUAGE_PT_PT
+        bool "Portuguese"
+    config LANGUAGE_PL_PL
+        bool "Polish"
+    config LANGUAGE_CS_CZ
+        bool "Czech"
+    config LANGUAGE_FI_FI
+        bool "Finnish"
+    config LANGUAGE_TR_TR
+        bool "Turkish"
+    config LANGUAGE_ID_ID
+        bool "Indonesian"
+    config LANGUAGE_UK_UA
+        bool "Ukrainian"
+    config LANGUAGE_RO_RO
+        bool "Romanian"
+endchoice
+
+choice BOARD_TYPE
+    prompt "Board Type"
+    config BOARD_TYPE_XIAOHUI_DEV
+        bool "xiaohuiwulala"
+        depends on IDF_TARGET_ESP32S3
+    config BOARD_TYPE_BREAD_COMPACT_WIFI
+        bool "Bread Compact WiFi (面包板)"
+        depends on IDF_TARGET_ESP32S3
+endchoice
+
+choice ESP_S3_LCD_EV_Board_Version_TYPE
+    depends on BOARD_TYPE_ESP_S3_LCD_EV_Board
+    prompt "EV_BOARD Type"
+    default ESP_S3_LCD_EV_Board_1p4
+    help
+        开发板硬件版本型号选择
+    config ESP_S3_LCD_EV_Board_1p4
+        bool "乐鑫ESP32_S3_LCD_EV_Board-MB_V1.4"
+    config ESP_S3_LCD_EV_Board_1p5
+        bool "乐鑫ESP32_S3_LCD_EV_Board-MB_V1.5"
+endchoice
+
+choice DISPLAY_OLED_TYPE
+    depends on BOARD_TYPE_BREAD_COMPACT_WIFI || BOARD_TYPE_BREAD_COMPACT_ML307 || BOARD_TYPE_BREAD_COMPACT_ESP32
+    prompt "OLED Type"
+    default OLED_SSD1306_128X32
+    help
+        OLED 屏幕类型选择
+    config OLED_SSD1306_128X32
+        bool "SSD1306, 分辨率128*32"
+    config OLED_SSD1306_128X64
+        bool "SSD1306, 分辨率128*64"
+    config OLED_SH1106_128X64
+        bool "SH1106, 分辨率128*64"
+endchoice
+
+choice DISPLAY_LCD_TYPE
+    depends on BOARD_TYPE_BREAD_COMPACT_WIFI_LCD || BOARD_TYPE_BREAD_COMPACT_ESP32_LCD || BOARD_TYPE_ESP32_CGC || BOARD_TYPE_ESP32P4_NANO || BOARD_TYPE_ESP32P4_WIFI6_Touch_LCD_XC || BOARD_TYPE_BREAD_COMPACT_WIFI_CAM
+    prompt "LCD Type"
+    default LCD_ST7789_240X320
+    help
+        屏幕类型选择
+    config LCD_ST7789_240X320
+        bool "ST7789, 分辨率240*320, IPS"
+    config LCD_ST7789_240X320_NO_IPS
+        bool "ST7789, 分辨率240*320, 非IPS"
+    config LCD_ST7789_170X320
+        bool "ST7789, 分辨率170*320"
+    config LCD_ST7789_172X320
+        bool "ST7789, 分辨率172*320"
+    config LCD_ST7789_240X280
+        bool "ST7789, 分辨率240*280"
+    config LCD_ST7789_240X240
+        bool "ST7789, 分辨率240*240"
+    config LCD_ST7789_240X240_7PIN
+        bool "ST7789, 分辨率240*240, 7PIN"
+    config LCD_ST7789_240X135
+        bool "ST7789, 分辨率240*135"
+    config LCD_ST7735_128X160
+        bool "ST7735, 分辨率128*160"
+    config LCD_ST7735_128X128
+        bool "ST7735, 分辨率128*128"
+    config LCD_ST7796_320X480
+        bool "ST7796, 分辨率320*480 IPS"
+    config LCD_ST7796_320X480_NO_IPS
+        bool "ST7796, 分辨率320*480, 非IPS"
+    config LCD_ILI9341_240X320
+        bool "ILI9341, 分辨率240*320"
+    config LCD_ILI9341_240X320_NO_IPS
+        bool "ILI9341, 分辨率240*320, 非IPS"
+    config LCD_GC9A01_240X240
+        bool "GC9A01, 分辨率240*240, 圆屏"
+    config LCD_TYPE_800_1280_10_1_INCH
+        bool "Waveshare 101M-8001280-IPS-CT-K Display"
+    config LCD_TYPE_800_1280_10_1_INCH_A
+        bool "Waveshare 10.1-DSI-TOUCH-A Display"
+    config LCD_TYPE_800_800_3_4_INCH
+        bool "Waveshare ESP32-P4-WIFI6-Touch-LCD-3.4C with 800*800 3.4inch round display"
+    config LCD_TYPE_720_720_4_INCH
+        bool "Waveshare ESP32-P4-WIFI6-Touch-LCD-4C with 720*720 4inch round display"
+    config LCD_CUSTOM
+        bool "自定义屏幕参数"
+endchoice
+
+choice DISPLAY_ESP32S3_KORVO2_V3
+    depends on BOARD_TYPE_ESP32S3_KORVO2_V3
+    prompt "ESP32S3_KORVO2_V3 LCD Type"
+    default ESP32S3_KORVO2_V3_LCD_ST7789
+    help
+        屏幕类型选择
+    config ESP32S3_KORVO2_V3_LCD_ST7789
+        bool "ST7789, 分辨率240*280"
+    config ESP32S3_KORVO2_V3_LCD_ILI9341
+        bool "ILI9341, 分辨率240*320"
+endchoice
+
+choice DISPLAY_ESP32S3_AUDIO_BOARD
+    depends on BOARD_TYPE_ESP32S3_AUDIO_BOARD
+    prompt "ESP32S3_AUDIO_BOARD LCD Type"
+    default AUDIO_BOARD_LCD_JD9853
+    help
+        屏幕类型选择
+    config AUDIO_BOARD_LCD_JD9853
+        bool "JD9853, 分辨率320*172"
+    config AUDIO_BOARD_LCD_ST7789
+        bool "ST7789, 分辨率240*320"
+endchoice
+
+config USE_WECHAT_MESSAGE_STYLE
+    bool "Enable WeChat Message Style"
+    default n
+    help
+        使用微信聊天界面风格
+
+config USE_ESP_WAKE_WORD
+    bool "Enable Wake Word Detection (without AFE)"
+    default n
+    depends on IDF_TARGET_ESP32C3 || IDF_TARGET_ESP32C5 || IDF_TARGET_ESP32C6 || (IDF_TARGET_ESP32 && SPIRAM)
+    help
+        支持 ESP32 C3、ESP32 C5 与 ESP32 C6，增加ESP32支持（需要开启PSRAM）
+
+config USE_AFE_WAKE_WORD
+    bool "Enable Wake Word Detection (AFE)"
+    default y
+    depends on (IDF_TARGET_ESP32S3 || IDF_TARGET_ESP32P4) && SPIRAM
+    help
+        需要 ESP32 S3 与 PSRAM 支持
+
+config USE_CUSTOM_WAKE_WORD
+    bool "Enable Custom Wake Word Detection"
+    default n
+    depends on (IDF_TARGET_ESP32S3 || IDF_TARGET_ESP32P4) && SPIRAM && (!USE_AFE_WAKE_WORD)
+    help
+        需要 ESP32 S3 与 PSRAM 支持
+        
+config CUSTOM_WAKE_WORD
+    string "Custom Wake Word"
+    default "xiao tu dou"
+    depends on USE_CUSTOM_WAKE_WORD
+    help
+        自定义唤醒词，中文用拼音表示，每个字之间用空格隔开
+
+config CUSTOM_WAKE_WORD_DISPLAY
+    string "Custom Wake Word Display"
+    default "小土豆"
+    depends on USE_CUSTOM_WAKE_WORD
+    help
+        唤醒后发送给服务器的问候语 
+
+config CUSTOM_WAKE_WORD_THRESHOLD
+    int "Custom Wake Word Threshold (%)"
+    default 20
+    range 1 99
+    depends on USE_CUSTOM_WAKE_WORD
+    help
+        自定义唤醒词阈值，范围1-99，越小越敏感，默认10
+
+config USE_AUDIO_PROCESSOR
+    bool "Enable Audio Noise Reduction"
+    default y
+    depends on (IDF_TARGET_ESP32S3 || IDF_TARGET_ESP32P4) && SPIRAM
+    help
+        需要 ESP32 S3 与 PSRAM 支持
+
+config USE_DEVICE_AEC
+    bool "Enable Device-Side AEC"
+    default n
+        depends on USE_AUDIO_PROCESSOR && (BOARD_TYPE_ESP_BOX_3 || BOARD_TYPE_ESP_BOX || BOARD_TYPE_ESP_BOX_LITE || BOARD_TYPE_LICHUANG_DEV || BOARD_TYPE_XIAOHUI_DEV \
+            || BOARD_TYPE_ESP32S3_KORVO2_V3 || BOARD_TYPE_ESP32S3_Touch_AMOLED_1_75 || BOARD_TYPE_ESP32S3_Touch_AMOLED_2_06 \
+            || BOARD_TYPE_ESP32P4_WIFI6_Touch_LCD_4B || BOARD_TYPE_ESP32P4_WIFI6_Touch_LCD_XC || BOARD_TYPE_ESP_S3_LCD_EV_Board_2 \
+            || BOARD_TYPE_ECHOEAR)
+    help
+        因为性能不够，不建议和微信聊天界面风格同时开启
+
+config USE_SERVER_AEC
+    bool "Enable Server-Side AEC (Unstable)"
+    default n
+    depends on USE_AUDIO_PROCESSOR
+    help
+        启用服务器端 AEC，需要服务器支持
+
+config USE_AUDIO_DEBUGGER
+    bool "Enable Audio Debugger"
+    default n
+    help
+        启用音频调试功能，通过UDP发送音频数据
+
+config USE_ACOUSTIC_WIFI_PROVISIONING
+    bool "Enable Acoustic WiFi Provisioning"
+    default n
+    help
+        启用声波配网功能，使用音频信号传输 WiFi 配置数据
+
+config AUDIO_DEBUG_UDP_SERVER
+    string "Audio Debug UDP Server Address"
+    default "192.168.2.100:8000"
+    depends on USE_AUDIO_DEBUGGER
+    help
+        UDP服务器地址，格式: IP:PORT，用于接收音频调试数据
+
+config RECEIVE_CUSTOM_MESSAGE
+    bool "Enable Custom Message Reception"
+    default n
+    help
+        启用接收自定义消息功能，允许设备接收来自服务器的自定义消息（最好通过 MQTT 协议）
+
+menu "China Mobile Lingxi AI heartbeat"
+
+config CMCC_HEARTBEAT_ENABLE
+    bool "Enable China Mobile Lingxi AI heartbeat report"
+    default y
+    help
+        启用中国移动灵犀 AI 泛终端管理平台心跳上报（cmcc_heartbeat.cc）。
+        设备会向平台 /v2/customer/device/report 定时上报，保证 24 小时内至少一次。
+
+config CMCC_HEARTBEAT_BASE_URL
+    string "Heartbeat service base URL"
+    default "https://ivs.chinamobiledevice.com:11443"
+    depends on CMCC_HEARTBEAT_ENABLE
+    help
+        灵犀 AI 平台正式环境地址。WiFi 链路走 HttpClient（支持自定义端口）；
+        4G(ML307) 链路端口随 host 一起下发给 AT+MHTTPCREATE，若模组不支持
+        带端口写法，可改用平台提供的其他域名/端口。
+
+choice CMCC_HEARTBEAT_DEVICE_NO_TYPE
+    prompt "Device number type"
+    default CMCC_HEARTBEAT_DEVICE_NO_TYPE_SN
+    depends on CMCC_HEARTBEAT_ENABLE
+    help
+        调用 /v2/customer/device/secret/info 时的 deviceNoType，必须与平台
+        导入设备时使用的类型一致，否则接口返回 500（设备或产品不存在）。
+
+    config CMCC_HEARTBEAT_DEVICE_NO_TYPE_SN
+        bool "SN"
+    config CMCC_HEARTBEAT_DEVICE_NO_TYPE_IMEI
+        bool "IMEI"
+    config CMCC_HEARTBEAT_DEVICE_NO_TYPE_CMEI
+        bool "CMEI"
+endchoice
+
+config CMCC_HEARTBEAT_DEVICE_NO
+    string "Device number (deviceNo)"
+    default ""
+    depends on CMCC_HEARTBEAT_ENABLE
+    help
+        平台内唯一标识设备的字串。留空时按协议 Q&A 兜底方案使用产品 ID
+        （需平台已把产品 ID 作为设备号导入），与 heartbeat_test.py 默认行为一致。
+        deviceNoType=IMEI 时留空则自动取 4G 模组 IMEI；
+        deviceNoType=CMEI 时留空则取下面的 CMEI 配置。
+
+config CMCC_HEARTBEAT_PRODUCT_ID
+    string "Product ID"
+    default "2911112043032350512"
+    depends on CMCC_HEARTBEAT_ENABLE
+    help
+        产品 ID，平台创建产品时生成。
+
+config CMCC_HEARTBEAT_PRODUCT_KEY
+    string "Product key"
+    default "uua32oglnb"
+    depends on CMCC_HEARTBEAT_ENABLE
+    help
+        产品密钥，平台创建产品时生成。
+
+config CMCC_HEARTBEAT_CMEI
+    string "CMEI (15 digits, non-cellular products)"
+    default ""
+    depends on CMCC_HEARTBEAT_ENABLE
+    help
+        非蜂窝类产品必传的 15 位 CMEI，蜂窝类产品留空即可。
+        也可以运行期通过 NVS 命名空间 cmcc_hb 的 cmei 键覆盖。
+
+config CMCC_HEARTBEAT_INTERVAL_SEC
+    int "Heartbeat interval (seconds)"
+    default 180
+    depends on CMCC_HEARTBEAT_ENABLE
+    help
+        两次心跳上报之间的基准间隔。协议要求 24 小时内至少上报一次
+        （默认 180 秒 = 3 分钟，便于联调验证；量产可改为 43200 = 12 小时）。
+
+config CMCC_HEARTBEAT_JITTER_SEC
+    int "Heartbeat random jitter (+/- seconds)"
+    default 900
+    depends on CMCC_HEARTBEAT_ENABLE
+    help
+        每次上报后叠加的随机偏移上限，避免大量设备集中上报。
+        为避免短周期下“偏移大于间隔”，实际偏移会被限制为不超过间隔的 1/4。
+
+config CMCC_HEARTBEAT_RETRY_SEC
+    int "Retry delay after a failed report (seconds)"
+    default 60
+    depends on CMCC_HEARTBEAT_ENABLE
+    help
+        上报失败（网络异常、平台报错）后的重试间隔，避免错过 24 小时窗口。
+
+config CMCC_HEARTBEAT_NET_SPEED
+    string "Reported netSpeed"
+    default "0Mbps"
+    depends on CMCC_HEARTBEAT_ENABLE
+    help
+        网络分级，无法获取时按协议传固定值 0Mbps。
+
+config CMCC_HEARTBEAT_PLATFORM
+    string "Reported platform"
+    default "RTOS"
+    depends on CMCC_HEARTBEAT_ENABLE
+    help
+        上报的操作系统标识，例如 RTOS、Android11。
+
+endmenu
+
+choice I2S_TYPE_TAIJIPI_S3
+    depends on BOARD_TYPE_ESP32S3_Taiji_Pi
+    prompt "taiji-pi-S3 I2S Type"
+    default TAIJIPAI_I2S_TYPE_STD
+    help
+        I2S 类型选择
+    config TAIJIPAI_I2S_TYPE_STD
+        bool "I2S Type STD"
+    config TAIJIPAI_I2S_TYPE_PDM
+        bool "I2S Type PDM"
+endchoice
+
+endmenu

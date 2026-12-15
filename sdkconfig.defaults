@@ -1,0 +1,66 @@
+# --- PSRAM / Memory ---
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_USE_MALLOC=y
+CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=128
+CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y
+# lwip / net80211 / pp / bt 的 .bss 自动放 PSRAM；main/linker.lf 再把摄像头 JPEG 表放过去。
+CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY=y
+# FreeRTOS 代码留在 flash（IDF 6 默认），ISR 用到的函数仍在 IRAM。省约 16KB 内部 SRAM。
+# CONFIG_FREERTOS_IN_IRAM is not set
+
+# --- WiFi TX Buffers: STATIC (PSRAM 场景下 DYNAMIC_TX_BUFFER 会被 Kconfig
+#     依赖 !(SPIRAM_TRY_ALLOCATE_WIFI_LWIP && ...) 禁用，只能选 Static) ---
+# 每个静态 TX 缓冲约 1.6KB 内部 SRAM。16 个时 WiFi 模式空闲只剩 15KB，麦克风重开时
+# I2S DMA 缓冲申请不到。上行只有 Opus 和偶尔一张照片，8 个够用。
+# cache(PSRAM) 由 64 增大到 128。
+CONFIG_ESP_WIFI_STATIC_TX_BUFFER=y
+CONFIG_ESP_WIFI_STATIC_TX_BUFFER_NUM=8
+CONFIG_ESP_WIFI_CACHE_TX_BUFFER_NUM=128
+
+# --- WiFi AMPDU (improves TX efficiency) ---
+CONFIG_ESP_WIFI_AMPDU_TX_ENABLED=y
+CONFIG_ESP_WIFI_TX_BA_WIN=6
+CONFIG_ESP32_WIFI_AMPDU_TX_ENABLED=y
+CONFIG_ESP32_WIFI_TX_BA_WIN=6
+
+# --- Bluetooth (reduce SRAM footprint) ---
+CONFIG_BT_NIMBLE_MSYS_2_BLOCK_COUNT=12
+
+# --- LWIP ---
+CONFIG_LWIP_MAX_SOCKETS=16
+# 4G 走 ML307 的 AT 指令（模组自己拿 IP），不用 PPPoS。
+# CONFIG_LWIP_PPP_SUPPORT is not set
+
+# NVS 页缓存放 PSRAM，省一点内部 SRAM。
+CONFIG_NVS_ALLOCATE_CACHE_IN_SPIRAM=y
+
+# --- 中国移动灵犀平台 心跳上报 ---
+# deviceNoType=SN，deviceNo 必须与平台导入设备时登记的号码一致，否则
+# /v2/customer/device/secret/info 返回 500（设备或产品不存在）。
+# 平台按这个 SN 返回 deviceId（本机为 854425594126469），deviceId/deviceSecret
+# 由平台签发并缓存在 NVS 命名空间 cmcc_hb，不在这里配置。
+CONFIG_CMCC_HEARTBEAT_DEVICE_NO="202610010001"
+# 量产间隔 12 小时（协议要求 24 小时内至少一次）。180 秒是联调值，会让 4G 模组睡不下去。
+CONFIG_CMCC_HEARTBEAT_INTERVAL_SEC=43200
+
+# 动态调频：待机降到 80MHz，非待机由 Application 锁回满频。不开自动浅睡。
+CONFIG_PM_ENABLE=y
+
+# 崩溃现场存 flash（分区表 coredump 分区），待机中 USB 断开时的崩溃也能事后读出。
+CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH=y
+
+# 设备端回声消除（与 config.json 一致）。服务器端 AEC 不能同时打开。
+CONFIG_USE_DEVICE_AEC=y
+# CONFIG_USE_SERVER_AEC is not set
+
+# 播放中只在听到「小慧小慧」时打断。命令词模型放在 flash 末尾的 model 分区。
+CONFIG_USE_CUSTOM_WAKE_WORD=y
+CONFIG_CUSTOM_WAKE_WORD="xiao hui xiao hui"
+CONFIG_CUSTOM_WAKE_WORD_DISPLAY="小慧小慧"
+CONFIG_CUSTOM_WAKE_WORD_THRESHOLD=10
+CONFIG_SR_MN_CN_MULTINET7_QUANT=y
+# CONFIG_SR_MN_CN_NONE is not set
+
+# 摄像头 DMA 使用 PSRAM，避免内部 SRAM 碎片导致 cam_dma_config 分配失败。
+CONFIG_CAMERA_PSRAM_DMA=y
+CONFIG_CAMERA_DMA_BUFFER_SIZE_MAX=8192
