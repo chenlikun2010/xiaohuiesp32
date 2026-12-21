@@ -372,6 +372,10 @@ void AfeAudioProcessor::AudioProcessorTask() {
 }
 
 void AfeAudioProcessor::EnableDeviceAec(bool enable) {
+    ApplyAec(enable, false);
+}
+
+void AfeAudioProcessor::ApplyAec(bool enable, bool preserve_vad) {
     if (enable) {
 #if CONFIG_USE_DEVICE_AEC
         if (!codec_ || !codec_->input_reference()) {
@@ -387,9 +391,11 @@ void AfeAudioProcessor::EnableDeviceAec(bool enable) {
         if (ns_enabled_) {
             afe_iface_->disable_ns(afe_data_);
         }
-        // 清掉聆听阶段的 VAD 拖尾，否则一开播就被当成“人还在说”而立刻打断。
-        is_speaking_ = false;
-        afe_iface_->reset_vad(afe_data_);
+        // The user can already be speaking when the local cue starts.
+        if (!preserve_vad) {
+            is_speaking_ = false;
+            afe_iface_->reset_vad(afe_data_);
+        }
         ESP_LOGI(TAG, "Device AEC on (aec=%d vad=%d)", aec_ret, vad_ret);
 #else
         ESP_LOGE(TAG, "Device AEC is not supported");

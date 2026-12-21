@@ -1,4 +1,5 @@
 #include "application.h"
+#include "wake_echo.h"
 #include "board.h"
 #include "display.h"
 #include "system_info.h"
@@ -43,82 +44,8 @@ static bool ContainsXiaohuiWake(const std::string& text) {
     return text.find(syllable, first + syllable.size()) != std::string::npos;
 }
 
-// ASR sometimes echoes the wake word ("小惠小惠") back as a user transcript.
-// With the local "在的" ack on screen, that would replace it with the wake word.
-// Accept only wake-word syllables (with common ASR variants) and no command.
 static bool IsWakeWordOnlyEcho(const std::string& text) {
-    std::string compact;
-    compact.reserve(text.size());
-    for (char ch : text) {
-        const unsigned char c = static_cast<unsigned char>(ch);
-        if (c == ' ' || c == '\t' || c == '\r' || c == '\n' ||
-            c == ',' || c == '.' || c == '!' || c == '?' || c == '~') {
-            continue;
-        }
-        compact.push_back(ch);
-    }
-    if (compact.empty() || compact.size() > 12) {
-        return false;
-    }
-    static const char* const variants[] = {"小慧", "小惠", "小会", "小灰"};
-    size_t pos = 0;
-    while (pos < compact.size()) {
-        bool matched = false;
-        for (const char* variant : variants) {
-            const size_t len = strlen(variant);
-            if (compact.compare(pos, len, variant) == 0) {
-                pos += len;
-                matched = true;
-                break;
-            }
-        }
-        if (!matched) {
-            return false;
-        }
-    }
-    return true;
-}
-
-// The audible local "在的" can be transcribed as a prefix of the real command
-// (e.g. "在的，讲个故事"). Strip only that leading ack phrase, keep the command.
-static std::string StripLocalAckPrefix(const std::string& text) {
-    size_t start = text.find_first_not_of(" \t\r\n");
-    if (start == std::string::npos) {
-        return text;
-    }
-    const std::string rest = text.substr(start);
-    static const char* const prefixes[] = {"我在呢", "我在这儿", "在的呢", "在呢", "在的"};
-    auto sep_len = [](const std::string& s, size_t pos) -> size_t {
-        static const char* const seps[] = {
-            " ", "\t", "\r", "\n", ",", ".", "!", "?", "~",
-            "，", "。", "、", "！", "？", "：", "；"
-        };
-        for (const char* sep : seps) {
-            const size_t len = strlen(sep);
-            if (s.compare(pos, len, sep) == 0) {
-                return len;
-            }
-        }
-        return 0;
-    };
-    for (const char* prefix : prefixes) {
-        const size_t len = strlen(prefix);
-        if (rest.compare(0, len, prefix) != 0) {
-            continue;
-        }
-        size_t after = len;
-        // 云端 ASR 可能把本地「在的」和指令直接粘在一起（如“在的拍照”），
-        // 唤醒保护窗口内也剥掉前缀，避免显示/识别成带「在的」的指令。
-        while (after < rest.size()) {
-            const size_t n = sep_len(rest, after);
-            if (n == 0) {
-                break;
-            }
-            after += n;
-        }
-        return rest.substr(after);
-    }
-    return text;
+    return wake_echo::WakeOnly(text);
 }
 
 #if ENABLE_PCA9557
@@ -776,7 +703,7 @@ void Application::Start() {
     APP_BOOT_TRACE("TRACE: before audio_service Initialize\n");
     audio_service_.Initialize(codec);
     APP_BOOT_TRACE("TRACE: after audio_service Initialize\n");
-    ESP_LOGI(TAG, "starting audio service...");
+    ESP_LOGI(TAG, "[WAKEFIX] loadcue-r2 guarded re-wake, ordered uplink, prompt AEC");
     APP_BOOT_TRACE("TRACE: before audio_service Start\n");
     audio_service_.Start();
     APP_BOOT_TRACE("TRACE: after audio_service Start\n");
@@ -817,6 +744,7 @@ void Application::Start() {
         }
     };
     callbacks.on_wake_word_detected = [this](const std::string& wake_word) {
+        local_detected_us_.store(esp_timer_get_time(), std::memory_order_release);
         xEventGroupSetBits(event_group_, MAIN_EVENT_WAKE_WORD_DETECTED);
     };
     callbacks.on_vad_change = [this](bool speaking) {
@@ -1037,6 +965,7 @@ void Application::Start() {
         }
     });
     protocol_->OnAudioChannelClosed([this, &board]() {
+        audio_service_.CloseUplinkTurn();
         Schedule([this, &board]() {
             drop_tts_until_us_.store(0);
             auto display = Board::GetInstance().GetDisplay();
@@ -1054,7 +983,9 @@ void Application::Start() {
                 board.SetPowerSaveMode(false);
                 board.SetCellularLowPower(false);
                 if (protocol_ && protocol_->OpenAudioChannel()) {
-                    if (audio_service_.IsPlaybackIdle() &&
+                    if (device_state_ == kDeviceStateListening) {
+                        QueueListenStart(false);
+                    } else if (audio_service_.IsPlaybackIdle() &&
                         device_state_ == kDeviceStateSpeaking &&
                         listening_mode_ != kListeningModeManualStop) {
                         SetDeviceState(kDeviceStateListening);
@@ -1257,8 +1188,22 @@ void Application::Start() {
                 // 唤醒词回传的本地「在的」只剥掉前缀；像「在的，拍照」这样的
                 // 真实指令必须继续处理并清掉唤醒保护窗口，否则后续 TTS 会被误丢。
                 std::string stt_display_text = stt_echo_text;
-                if (esp_timer_get_time() < local_ack_guard_until_us_.load()) {
-                    stt_display_text = StripLocalAckPrefix(stt_echo_text);
+                const auto first = stt_echo_text.find_first_not_of(" \t\r\n");
+                const bool tool_result = first != std::string::npos && stt_echo_text[first] == '%';
+                uint32_t wake = pending_wake_stt_.load(std::memory_order_acquire);
+                const int64_t now = esp_timer_get_time();
+                const bool in_turn = wake != 0 && wake == wake_epoch_.load() &&
+                    now - last_wake_source_us_.load() < 20000000LL;
+                if (!tool_result && in_turn) {
+                    const auto command = wake_echo::Command(stt_echo_text,
+                        now < local_ack_guard_until_us_.load());
+                    if (command.size() != stt_echo_text.size()) {
+                        ESP_LOGI(TAG, "[WAKEFIX] STT trimmed epoch=%u prefix_bytes=%u",
+                            (unsigned)wake, (unsigned)(stt_echo_text.size() - command.size()));
+                    } else {
+                        ESP_LOGI(TAG, "[WAKEFIX] STT clean epoch=%u", (unsigned)wake);
+                    }
+                    stt_display_text.assign(command.data(), command.size());
                     if (stt_display_text.empty()) {
                         ESP_LOGW(TAG, "Ignore local-ack-only STT: %s", stt_echo_text.c_str());
                         return;
@@ -1266,10 +1211,13 @@ void Application::Start() {
                 }
                 // A real user command starts a new turn; the local-ack guard
                 // must not suppress that turn's legitimate response.
-                local_ack_guard_until_us_.store(0);
-                suppress_tts_until_us_.store(0);
-                drop_tts_until_us_.store(0);
-                ack_text_owner_.store(false);
+                if (!tool_result) {
+                    if (wake) pending_wake_stt_.compare_exchange_strong(wake, 0);
+                    local_ack_guard_until_us_.store(0);
+                    suppress_tts_until_us_.store(0);
+                    drop_tts_until_us_.store(0);
+                    ack_text_owner_.store(false);
+                }
                 //ASR结果收到时间戳
                 // ESP_LOGI(TAG, "[TIMING] STT result, ms=%ld", (int32_t)(esp_timer_get_time() / 1000));
                 ESP_LOGI(TAG, ">> %s", stt_display_text.c_str());
@@ -1445,6 +1393,33 @@ void Application::EnqueueProtocolTask(std::function<void()> fn) {
     xSemaphoreGive(protocol_tx_sem_);
 }
 
+void Application::QueueListenStart(bool interrupt) {
+    const uint32_t turn = audio_service_.BeginUplinkTurn(
+        listening_mode_ != kListeningModeManualStop);
+    const int64_t queued_us = esp_timer_get_time();
+    EnqueueProtocolTask([this, turn, interrupt, mode = listening_mode_, queued_us]() {
+        std::unique_lock<std::mutex> writer(uplink_write_mutex_);
+        if (!audio_service_.IsUplinkStarting(turn)) return;
+        if (interrupt && protocol_) {
+            protocol_->SendAbortSpeaking(kAbortReasonWakeWordDetected);
+            if (!audio_service_.IsUplinkStarting(turn)) return;
+        }
+        const bool sent = protocol_ && protocol_->SendStartListening(mode);
+        writer.unlock();
+        if (!audio_service_.FinishUplinkStart(turn, sent)) return;
+        ESP_LOGI(TAG, "[WAKEFIX] listen control turn=%u elapsed_ms=%u", (unsigned)turn,
+                 (unsigned)((esp_timer_get_time() - queued_us) / 1000));
+        if (!sent) {
+            ESP_LOGW(TAG, "[WAKEFIX] listen start failed");
+            {
+                std::lock_guard<std::mutex> lock(error_text_mutex_);
+                last_error_message_ = Lang::Strings::SERVER_ERROR;
+            }
+            xEventGroupSetBits(event_group_, MAIN_EVENT_ERROR);
+        }
+    });
+}
+
 void Application::ProtocolTaskEntry(void* arg) {
     auto* app = static_cast<Application*>(arg);
     for (;;) {
@@ -1462,35 +1437,41 @@ void Application::ProtocolTaskEntry(void* arg) {
     }
 }
 
+void Application::DrainUplink() {
+    // Called by either the worker or its no-worker fallback, never both.
+    uint32_t turn = 0;
+    while (auto packet = audio_service_.PopPacketFromSendQueue(turn)) {
+        std::unique_lock<std::mutex> writer(uplink_write_mutex_);
+        if (!audio_service_.CanSendUplink(turn)) continue;
+        if (turn != last_sent_turn_) {
+            last_sent_turn_ = turn;
+            sent_frames_ = 0;
+        }
+        const bool pre_roll = packet->pre_roll;
+        const int64_t started = esp_timer_get_time();
+        const bool ok = protocol_ && protocol_->SendAudio(std::move(packet));
+        writer.unlock();
+        if (!ok) {
+            ESP_LOGW(TAG, "[WAKEFIX] tx failed turn=%u after=%u", (unsigned)turn,
+                     (unsigned)sent_frames_);
+            audio_service_.DropFailedUplink(turn);
+            break;
+        }
+        ++sent_frames_;
+        const unsigned elapsed = static_cast<unsigned>((esp_timer_get_time() - started) / 1000);
+        if (sent_frames_ == 1 || elapsed >= 180) {
+            // SendAudio returning true means local transport acceptance only.
+            ESP_LOGI(TAG, "[WAKEFIX] tx turn=%u frames=%u pre=%d write_ms=%u",
+                     (unsigned)turn, (unsigned)sent_frames_, pre_roll, elapsed);
+        }
+    }
+}
+
 void Application::UplinkTaskEntry(void* arg) {
     auto* app = static_cast<Application*>(arg);
     for (;;) {
         xSemaphoreTake(app->uplink_sem_, portMAX_DELAY);
-        for (;;) {
-            auto packet = app->audio_service_.PopPacketFromSendQueue();
-            if (!packet) {
-                break;
-            }
-            // Same policy as the old main-loop drain: don't send user voice
-            // while TTS is playing in realtime mode unless barge-in happened.
-            if (app->device_state_ == kDeviceStateSpeaking &&
-                app->listening_mode_ == kListeningModeRealtime &&
-                !app->aborted_.load()) {
-                continue;
-            }
-            // Pre-roll was captured before the local ack started; never drop it
-            // with the ack-echo mute. Otherwise the first words spoken right
-            // after the wake word are lost.
-            if (!packet->pre_roll &&
-                esp_timer_get_time() < app->local_ack_mute_until_us_.load()) {
-                continue;
-            }
-            if (app->protocol_ == nullptr ||
-                !app->protocol_->SendAudio(std::move(packet))) {
-                app->audio_service_.DropPendingUplink();
-                break;
-            }
-        }
+        app->DrainUplink();
     }
 }
 
@@ -1532,22 +1513,7 @@ void Application::MainEventLoop() {
 
         if ((bits & MAIN_EVENT_SEND_AUDIO) && uplink_task_handle_ == nullptr) {
             deepsleep_note_activity();
-            while (auto packet = audio_service_.PopPacketFromSendQueue()) {
-                // 播放时不把人声送给服务器，避免普通说话被当成打断。
-                // 本地认出「小慧小慧」之后 aborted_ 置位，后面的话再上传。
-                if (device_state_ == kDeviceStateSpeaking &&
-                    listening_mode_ == kListeningModeRealtime &&
-                    !aborted_.load()) {
-                    continue;
-                }
-                if (!protocol_->SendAudio(std::move(packet))) {
-                    // 发送失败时队列里往往还有数据。编码任务看到发送队列满就会停，
-                    // 不再产生新的发送事件，麦克风就会一直被丢掉。
-                    xEventGroupSetBits(event_group_, MAIN_EVENT_SEND_AUDIO);
-                    vTaskDelay(pdMS_TO_TICKS(20));
-                    break;
-                }
-            }
+            DrainUplink();
         }
 
         if (bits & MAIN_EVENT_WAKE_WORD_DETECTED) {
@@ -2027,22 +1993,29 @@ void Application::RestartTurnFromWake(uint32_t epoch, const char* source) {
     follow_on_open_.store(false);
     speaking_hold_until_us_.store(0);
     audio_service_.AbortPlayback();
-    audio_service_.DropPendingUplink();
-    audio_service_.CancelListenPreRollCapture(true);
-    audio_service_.BeginListenPreRollCapture();
-    EnqueueProtocolTask([this]() {
-        if (protocol_) {
-            protocol_->SendAbortSpeaking(kAbortReasonWakeWordDetected);
-            protocol_->SendStartListening(listening_mode_);
-        }
-    });
+    QueueListenStart(true);
+    // The local recognizer stops itself on a hit. Listening -> Listening
+    // skips SetDeviceState, so it must be re-armed here as well.
+    audio_service_.EnableSpeakingCommand(true);
     barge_in_quick_listen_.store(true);
     PlayWakeAck(epoch, who);
 }
 
 void Application::OnWakeWordDetected() {
     uint32_t epoch = 0;
-    if (!AcceptWakeSource(epoch, "Wake word")) {
+    const int64_t detected_us = local_detected_us_.load(std::memory_order_acquire);
+    if (device_state_ == kDeviceStateActivating) {
+        SetDeviceState(kDeviceStateIdle);
+        return;
+    }
+    if (!protocol_ || (device_state_ != kDeviceStateIdle &&
+        device_state_ != kDeviceStateSpeaking && device_state_ != kDeviceStateListening)) return;
+    if (!AcceptWakeSource(epoch, "Wake word", detected_us)) {
+        if (device_state_ == kDeviceStateListening || device_state_ == kDeviceStateSpeaking) {
+            audio_service_.EnableSpeakingCommand(true);
+        } else if (device_state_ == kDeviceStateIdle) {
+            audio_service_.EnableWakeWordDetection(true);
+        }
         return;
     }
     // Any barge-in invalidates the previous photo turn before any audio prompt.
@@ -2053,18 +2026,8 @@ void Application::OnWakeWordDetected() {
     // local "在的" text is visible and the interrupted photo cannot linger.
     ClearPhotoDisplay();
 
-    if (!protocol_) {
-        return;
-    }
-
     if (device_state_ == kDeviceStateIdle) {
         NoteUserWake();
-        // Drop the pre-wake buffer: it contains the previous speech and the
-        // wake word itself. Uploading it makes the cloud transcribe stale
-        // words / "小慧小慧" as a new turn and delays the real command.
-        audio_service_.CancelListenPreRollCapture(true);
-        audio_service_.BeginListenPreRollCapture();
-
         if (!protocol_->IsAudioChannelOpened()) {
             SetDeviceState(kDeviceStateConnecting);
             if (!protocol_->OpenAudioChannel()) {
@@ -2104,10 +2067,7 @@ void Application::OnWakeWordDetected() {
         follow_on_open_.store(false);
         speaking_hold_until_us_.store(0);
         listen_hold_until_us_.store(0);
-            audio_service_.AbortPlayback();
-        audio_service_.DropPendingUplink();
-        audio_service_.CancelListenPreRollCapture(true);
-        audio_service_.BeginListenPreRollCapture();
+        audio_service_.AbortPlayback();
         barge_in_quick_listen_.store(true);
         EnqueueProtocolTask([this]() {
             if (protocol_) {
@@ -2117,25 +2077,14 @@ void Application::OnWakeWordDetected() {
         // 不把「小慧小慧」当成本轮指令。服务器 notify 触发的 TTS 偶发 packets=0，
         // 用本地音效保证一定能听到「在的」。同时压掉服务器针对同一唤醒回的 TTS，
         // 避免本地和云端各说一遍。统一由 PlayWakeAck 负责。
-        const bool processor_running = audio_service_.IsAudioProcessorRunning();
+        // A single listen start follows the abort, even with a live AFE.
         SetListeningMode(PrepareListeningModeForChat());
-        // 播放时语音处理已经开着，进入聆听不会再发 listen start。补一次。
-        if (processor_running) {
-            EnqueueProtocolTask([this, mode = listening_mode_]() {
-                if (protocol_) {
-                    protocol_->SendStartListening(mode);
-                }
-            });
-        }
         PlayWakeAck(epoch, "Wake word barge-in");
-        ESP_LOGI(TAG, "Wake word barge-in, notify server to say 在的");
     } else if (device_state_ == kDeviceStateListening) {
         // The photo answer text can still be on screen after TTS stopped, so
         // the device is Listening. A new "小惠" must still acknowledge and
         // restart the turn instead of silently doing nothing.
         RestartTurnFromWake(epoch, "Wake word");
-    } else if (device_state_ == kDeviceStateActivating) {
-        SetDeviceState(kDeviceStateIdle);
     }
 }
 
@@ -2441,8 +2390,9 @@ void Application::MaybeReturnToListening() {
         return;
     }
     tts_segment_stopped_.store(false);
-    const bool flush_overlap = barge_in_quick_listen_.exchange(false);
-    flush_speaking_overlap_ = flush_overlap;
+    // The acknowledgement already ran in Listening. Do not replay the
+    // following TTS when it ends.
+    barge_in_quick_listen_.store(false);
     ESP_LOGI(TAG, "Segment playback finished, return to listening");
     SetDeviceState(kDeviceStateListening);
     // A photo turn is only displayed for the duration of its spoken answer.
@@ -2541,7 +2491,7 @@ ListeningMode Application::PrepareListeningModeForChat() {
     auto codec = Board::GetInstance().GetAudioCodec();
     if (codec != nullptr && codec->input_reference()) {
         // Prompt-to-speak: auto-arm AEC for this chat session.
-        // Hardware AEC engages only while Speaking; Listening stays on VAD.
+        // VAD remains active. Use reference cancellation for TTS and the local wake cue.
         if (aec_mode_ != kAecOnDeviceSide) {
             aec_mode_ = kAecOnDeviceSide;
             ESP_LOGI(TAG, "Auto-enable device AEC for chat barge-in");
@@ -2607,9 +2557,21 @@ void Application::SetDeviceState(DeviceState state) {
     if (state != kDeviceStateSpeaking && state != kDeviceStateListening) {
         audio_service_.EnableSpeakingCommand(false);
     }
-    // 播放中上行在主循环里会被丢掉，干脆不编码，把 CPU 留给 AEC 和唤醒词。
-    audio_service_.SetUplinkMuted(state == kDeviceStateSpeaking &&
-                                  listening_mode_ == kListeningModeRealtime);
+    if (state == kDeviceStateListening) {
+        QueueListenStart(false);
+        if (!audio_service_.IsAudioProcessorRunning()) {
+            audio_service_.EnableVoiceProcessing(true, false);
+            audio_service_.EnableWakeWordDetection(false);
+        }
+#if CONFIG_USE_DEVICE_AEC
+        // The mic feed separately follows the actual local acknowledgement.
+        audio_service_.EnableDeviceAec(false);
+#endif
+    } else {
+        if (previous_state == kDeviceStateListening) audio_service_.CloseUplinkTurn();
+        audio_service_.SetUplinkMuted(state == kDeviceStateSpeaking &&
+                                      listening_mode_ == kListeningModeRealtime);
+    }
 
     // Send the state change event
     DeviceStateEventManager::GetInstance().PostStateChangeEvent(previous_state, state);
@@ -2635,6 +2597,9 @@ void Application::SetDeviceState(DeviceState state) {
             pending_idle_ = false;
             idle_grace_count_ = 0;
             barge_in_pending_ = false;
+            barge_in_quick_listen_.store(false);
+            pending_wake_stt_.store(0);
+            audio_service_.CancelListenPreRollCapture();
             DisableAecOnStandby();
             display->SetStatus(Lang::Strings::STANDBY);
             display->SetEmotion("neutral");
@@ -2704,40 +2669,10 @@ void Application::SetDeviceState(DeviceState state) {
             display->SetStatus(Lang::Strings::LISTENING);
             display->SetEmotion("neutral");
             display->HideTimeScreen();
-            // Make sure the audio processor is running
-            if (!audio_service_.IsAudioProcessorRunning()) {
-                // Send the start listening command off the main loop.
-                EnqueueProtocolTask([this, mode = listening_mode_]() {
-                    if (protocol_) {
-                        protocol_->SendStartListening(mode);
-                    }
-                });
-                audio_service_.QueuePreRollToSendQueue();
-                audio_service_.EnableVoiceProcessing(true, false);
-                audio_service_.EnableWakeWordDetection(false);
-            } else if (previous_state == kDeviceStateSpeaking) {
-                EnqueueProtocolTask([this, mode = listening_mode_]() {
-                    if (protocol_) {
-                        protocol_->SendStartListening(mode);
-                    }
-                });
-                // 只有打断后的那句提示音期间，才把当时说的话补上去。
-                // 故事播完时再灌入几秒录音，会把发送队列撑满，之后麦克风全部被丢。
-                if (flush_speaking_overlap_) {
-                    audio_service_.QueuePreRollToSendQueue(AUDIO_SPEAKING_OVERLAP_PRE_ROLL_MS);
-                    flush_speaking_overlap_ = false;
-                } else {
-                    audio_service_.CancelListenPreRollCapture(true);
-                }
-            }
             // Keep the command-word engine alive while Listening: cloud text can
             // remain on screen after TTS stops, and the user must still be able
             // to interrupt with "小惠".
             audio_service_.EnableSpeakingCommand(true);
-#if CONFIG_USE_DEVICE_AEC
-            // Listening always uses VAD. AEC (if enabled) is only engaged while Speaking.
-            audio_service_.EnableDeviceAec(false);
-#endif
             break;
         case kDeviceStateSpeaking:
             vad_speaking_ = false;
@@ -2833,10 +2768,12 @@ void Application::WakeWordInvoke(const std::string& wake_word) {
     }
 }
 
-void Application::BargeInFromExternalWake() {
-    Schedule([this]() {
+void Application::BargeInFromExternalWake(int64_t detected_us) {
+    Schedule([this, detected_us]() {
+        if (!protocol_ || (device_state_ != kDeviceStateListening &&
+                           device_state_ != kDeviceStateSpeaking)) return;
         uint32_t epoch = 0;
-        if (!AcceptWakeSource(epoch, "External wake")) {
+        if (!AcceptWakeSource(epoch, "External wake", detected_us)) {
             return;
         }
         // GPIO9 is the external voice-chip wake. Treat it exactly like the
@@ -2856,13 +2793,10 @@ void Application::BargeInFromExternalWake() {
             return;
         }
         ESP_LOGI(TAG, "External wake barge-in (voice chip GPIO9)");
-        const bool processor_running = audio_service_.IsAudioProcessorRunning();
+        barge_in_quick_listen_.store(true);
         AbortSpeaking(kAbortReasonWakeWordDetected);
         if (device_state_ != kDeviceStateListening) {
             SetListeningMode(PrepareListeningModeForChat());
-        } else if (processor_running) {
-            // 处理器一直开着，进入聆听不会再发 listen start。
-            protocol_->SendStartListening(listening_mode_);
         }
         PlayWakeAck(epoch, "External wake barge-in");
     });
@@ -3113,14 +3047,17 @@ void Application::ScheduleWakeConnectRetry(uint32_t epoch) {
     }
 }
 
-bool Application::AcceptWakeSource(uint32_t& epoch, const char* source) {
+bool Application::AcceptWakeSource(uint32_t& epoch, const char* source, int64_t detected_us) {
     const int64_t now = esp_timer_get_time();
     int64_t previous = last_wake_source_us_.load(std::memory_order_relaxed);
-    while (now - previous >= 1500LL * 1000) {
+    while (detected_us > 0 && (previous == 0 || detected_us - previous >= 1500LL * 1000)) {
         if (last_wake_source_us_.compare_exchange_weak(
-                previous, now, std::memory_order_relaxed)) {
+                previous, detected_us, std::memory_order_relaxed)) {
+            // Both GPIO9 and MultiNet have exactly this one cut point.
             epoch = ++wake_epoch_;
+            audio_service_.BeginWakeCapture(detected_us);
             ack_epoch_.store(0, std::memory_order_relaxed);
+            pending_wake_stt_.store(epoch, std::memory_order_release);
             // Start the duplicate-ack mute before opening the channel: the
             // server can send its "在的" TTS start before PlayWakeAck() runs.
             drop_tts_until_us_.store(now + 6LL * 1000 * 1000);
@@ -3198,10 +3135,7 @@ void Application::PlayWakeAck(uint32_t epoch, const char* source) {
     // local_ack_guard for duplicate ack text/STT, not for all TTS.
     suppress_tts_until_us_.store(now + 2LL * 1000 * 1000);
     local_ack_guard_until_us_.store(now + 5LL * 1000 * 1000);
-    // Do not mute uplink for the local ack: any mute also swallowed the first
-    // command words. Duplicate cloud-ack TTS and ack-like STT are filtered
-    // separately, so sending the ack echo is safe.
-    local_ack_mute_until_us_.store(0);
+    // The speaker task tags the actual cue. Keep live speech flowing.
     // First cloud STT after wake can take close to the normal listen timeout.
     accept_downlink_until_us_.store(now + 20 * 1000 * 1000);
     listen_hold_until_us_.store(now + 20 * 1000 * 1000);
@@ -3215,7 +3149,7 @@ void Application::PlayWakeAck(uint32_t epoch, const char* source) {
     if (auto display = Board::GetInstance().GetDisplay()) {
         display->SetChatMessage("assistant", "在的");
     }
-    audio_service_.PlaySound(Lang::Sounds::OGG_ZAIDE);
+    audio_service_.PlaySound(Lang::Sounds::OGG_ZAIDE, OPUS_FRAME_DURATION_MS, epoch);
 }
 
 void Application::TryFinishUserWake(uint32_t epoch) {
@@ -3279,26 +3213,25 @@ void Application::TryFinishUserWake(uint32_t epoch) {
     wake_ack_pending_ = false;
 }
 
-void Application::StartVoiceChatWithServerAck(const std::string& text) {
+void Application::StartVoiceChatWithServerAck(const std::string& text, int64_t detected_us) {
     if (protocol_ == nullptr) {
         ESP_LOGE(TAG, "Cannot start server wake ack: protocol not initialized");
         return;
     }
 
-    Schedule([this, text]() {
+    Schedule([this, detected_us]() {
         if (device_state_ != kDeviceStateIdle && device_state_ != kDeviceStateConnecting) {
             ESP_LOGW(TAG, "Ignore server wake ack outside idle state");
             return;
         }
         uint32_t epoch = 0;
-        if (!AcceptWakeSource(epoch, "Idle wake")) {
+        if (!AcceptWakeSource(epoch, "Idle wake", detected_us)) {
             return;
         }
 
         NoteUserWake();
         wake_ack_pending_ = true;
         wake_connect_attempts_ = 0;
-        audio_service_.BeginListenPreRollCapture();
         if (device_state_ == kDeviceStateIdle) {
             SetDeviceState(kDeviceStateConnecting);
         }

@@ -22,6 +22,7 @@ public:
     virtual void OnVadStateChange(std::function<void(bool speaking)> callback) = 0;
     virtual size_t GetFeedSize() = 0;
     virtual void EnableDeviceAec(bool enable) = 0;
+    virtual void EnablePromptAec() { EnableDeviceAec(true); }
     /** 关门、拍手这类短促冲击正在干扰 AEC 时为 true，这段时间不要当成人声打断。 */
     virtual bool ImpulseGuardActive() const { return false; }
 };

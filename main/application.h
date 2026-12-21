@@ -71,7 +71,7 @@ public:
     void ReconnectOnCurrentNetwork();
     void WakeWordInvoke(const std::string& wake_word);
     /** 外部芯片在播放中听到唤醒词：打断回到聆听，保持当前的实时模式。 */
-    void BargeInFromExternalWake();
+    void BargeInFromExternalWake(int64_t detected_us);
     bool CanEnterSleepMode();
     /** 待机浅睡循环每拍调用：刷新时钟；返回 true 表示要整机醒来。 */
     bool OnStandbyTick();
@@ -97,7 +97,7 @@ public:
     void CheckAndResetMicrophone(const Timer_Task& task);
     void SendNotifyMessage(const std::string& text, bool interrupt) ;
     /** Start a chat and let the server synthesize the wake acknowledgement. */
-    void StartVoiceChatWithServerAck(const std::string& text);
+    void StartVoiceChatWithServerAck(const std::string& text, int64_t detected_us);
     bool EnsureAudioChannelOpened();
 private:
     Application();
@@ -131,9 +131,9 @@ private:
     // While a local wake ack plays, drop a cloud TTS whose first sentence is
     // another "在的/在呢" (server-generated duplicate), even if it arrives late.
     std::atomic<int64_t> local_ack_guard_until_us_{0};
-    // Drop uplink while the local ack is audible so the server does not
-    // transcribe our own "在的" and answer it a second time.
-    std::atomic<int64_t> local_ack_mute_until_us_{0};
+    // This applies only to the first real STT. Never extend the TTS mute.
+    std::atomic<uint32_t> pending_wake_stt_{0};
+    std::atomic<int64_t> local_detected_us_{0};
     // Unified wake/ack ownership. Every accepted wake gets one epoch; only
     // the first source within the dedupe window owns the turn, and only that
     // epoch may play one local ack.
@@ -178,6 +178,11 @@ private:
     // upload holds the AT transaction lock and would otherwise freeze state.
     SemaphoreHandle_t uplink_sem_ = nullptr;
     TaskHandle_t uplink_task_handle_ = nullptr;
+    std::mutex uplink_write_mutex_;
+    uint32_t last_sent_turn_ = 0;
+    uint32_t sent_frames_ = 0;
+    void QueueListenStart(bool interrupt);
+    void DrainUplink();
     std::mutex protocol_tx_mutex_;
     std::deque<std::function<void()>> protocol_tx_tasks_;
     SemaphoreHandle_t protocol_tx_sem_ = nullptr;
@@ -197,7 +202,6 @@ private:
     void ClearPhotoDisplay();
     // 唤醒词打断后的那句短回复不要套用歌曲空档等待。
     std::atomic<bool> barge_in_quick_listen_{false};
-    bool flush_speaking_overlap_ = false;
     bool barge_in_pending_ = false;
     // Written by the protocol callback, read by the main loop.
     std::mutex tts_text_mutex_;
@@ -244,7 +248,7 @@ private:
     void NoteUserWake();
     void CancelUserWakeGuard();
     bool UserWakeGuardActive() const;
-    bool AcceptWakeSource(uint32_t& epoch, const char* source);
+    bool AcceptWakeSource(uint32_t& epoch, const char* source, int64_t detected_us);
     void PlayWakeAck(uint32_t epoch, const char* source);
     void RestartTurnFromWake(uint32_t epoch, const char* source);
     void TryFinishUserWake(uint32_t epoch = 0);

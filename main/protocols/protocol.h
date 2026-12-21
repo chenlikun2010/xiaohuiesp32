@@ -11,8 +11,8 @@ struct AudioStreamPacket {
     int sample_rate = 0;
     int frame_duration = 0;
     uint32_t timestamp = 0;
-    // Pre-roll frames were captured before the local wake ack started; they
-    // must bypass the ack's uplink mute or the user's first words are lost.
+    // Local metadata only. No change to the wire format.
+    uint32_t wake_epoch = 0;
     bool pre_roll = false;
     // Local prompts (wake ack, wait music) must not count toward the long
     // playback/deep rebuffer heuristic used for news and songs.
@@ -78,7 +78,7 @@ public:
     virtual bool IsAudioChannelOpened() const = 0;
     virtual bool SendAudio(std::unique_ptr<AudioStreamPacket> packet) = 0;
     virtual void SendWakeWordDetected(const std::string& wake_word);
-    virtual void SendStartListening(ListeningMode mode);
+    virtual bool SendStartListening(ListeningMode mode);
     virtual void SendStopListening();
     virtual void SendAbortSpeaking(AbortReason reason);
     virtual void SendMcpMessage(const std::string& message);

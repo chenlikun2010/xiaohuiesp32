@@ -63,7 +63,7 @@ void Protocol::SendTextMessage(const std::string& wake_word) {
    }
 }
 
-void Protocol::SendStartListening(ListeningMode mode) {
+bool Protocol::SendStartListening(ListeningMode mode) {
     std::string message = "{\"session_id\":\"" + session_id_ + "\"";
     message += ",\"type\":\"listen\",\"state\":\"start\"";
     if (mode == kListeningModeRealtime) {
@@ -74,7 +74,7 @@ void Protocol::SendStartListening(ListeningMode mode) {
         message += ",\"mode\":\"manual\"";
     }
     message += "}";
-    SendText(message);
+    return SendText(message);
 }
 
 void Protocol::SendStopListening() {

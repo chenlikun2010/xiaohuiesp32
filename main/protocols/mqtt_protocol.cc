@@ -357,14 +357,14 @@ bool MqttProtocol::SendAudio(std::unique_ptr<AudioStreamPacket> packet) {
 }
 
 
-void MqttProtocol::SendStartListening(ListeningMode mode) {
+bool MqttProtocol::SendStartListening(ListeningMode mode) {
     {
         std::lock_guard<std::mutex> lock(channel_mutex_);
         local_sequence_ = 0;
         remote_sequence_ = 0;
         has_downlink_sequence_ = false;
     }
-    Protocol::SendStartListening(mode);
+    return Protocol::SendStartListening(mode);
 }
 
 void MqttProtocol::CloseAudioChannel(bool send_goodbye) {

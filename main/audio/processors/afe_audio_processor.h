@@ -29,6 +29,7 @@ public:
     void OnVadStateChange(std::function<void(bool speaking)> callback) override;
     size_t GetFeedSize() override;
     void EnableDeviceAec(bool enable) override;
+    void EnablePromptAec() override { ApplyAec(true, true); }
     bool ImpulseGuardActive() const override;
 
 private:
@@ -54,6 +55,7 @@ private:
     int64_t impulse_low_us_ = 0;
     std::vector<int16_t> output_buffer_;
 
+    void ApplyAec(bool enable, bool preserve_vad);
     void WatchImpulse(const int16_t* data, size_t samples);
     void RecoverFromImpulse();
     void AudioProcessorTask();

@@ -20,6 +20,9 @@
 
 #include "audio_codec.h"
 #include "audio_processor.h"
+#include "uplink_pre_roll.h"
+#include "uplink_turn.h"
+#include "wake_lookahead.h"
 #include "processors/audio_debugger.h"
 #include "wake_word.h"
 #include "processors/wake_word_level.h"
@@ -41,7 +44,7 @@
 #define MAX_ENCODE_TASKS_IN_QUEUE 4
 #define MAX_PLAYBACK_TASKS_IN_QUEUE 6 //默认是2,减少内存占用，6帧×60ms=360ms 配合大DMA足够
 #define MAX_DECODE_PACKETS_IN_QUEUE (2400 / OPUS_FRAME_DURATION_MS)
-#define MAX_SEND_PACKETS_IN_QUEUE (2400 / OPUS_FRAME_DURATION_MS)
+#define MAX_SEND_PACKETS_IN_QUEUE (2400 / OPUS_FRAME_DURATION_MS + WakeLookahead::kWindow)
 #define ENABLE_PLAYBACK_STARTUP_BUFFER_DELAY 1  // 1: 积累必要首包(默认240ms/4包)后平滑播放，避免抖动与破音
 #define ENABLE_PLAYBACK_REBUFFER_DELAY 1        // 1: 播放欠载后重新轻量缓存，避免0-PCM硬切换杂音
 #define DEFAULT_PLAYBACK_STARTUP_BUFFER_MS 720  // 12包×60ms，吸收4G 300～600ms抖动，减少播放断续
@@ -66,7 +69,6 @@
 
 #define AUDIO_PRE_ROLL_MAX_DURATION_MS 1000
 #define AUDIO_LISTEN_ARMING_PRE_ROLL_DURATION_MS 1500
-#define AUDIO_SPEAKING_OVERLAP_PRE_ROLL_MS 4000
 
 
 #define AS_EVENT_AUDIO_TESTING_RUNNING      (1 << 0)
@@ -92,9 +94,11 @@ enum AudioTaskType {
 struct AudioTask {
     AudioTaskType type;
     std::vector<int16_t> pcm;
-    uint32_t timestamp;
+    uint32_t timestamp = 0;
+    uint32_t wake_epoch = 0;
     uint32_t generation = 0;
     bool pre_roll = false;
+    bool vad_speech = false;
     bool local = false;
 };
 
@@ -138,19 +142,16 @@ public:
     void EnableDeviceAec(bool enable);
     /** AFE 继续跑（AEC、唤醒词照常），只是不再编码上行。 */
     void SetUplinkMuted(bool muted) { uplink_muted_.store(muted, std::memory_order_relaxed); }
-    /** 丢掉还没发出去的上行，避免打断前的唤醒词录音混进下一句。 */
-    void DropPendingUplink();
-
-    /**
-     * Pre-roll capture: while the audio channel is being opened, keep
-     * buffering the most recent mic audio so the beginning of the utterance
-     * (button press / wake word) is not lost. QueuePreRollToSendQueue()
-     * sends the buffered audio once listening starts.
-     */
+    // Reset all pending audio at the accepted hardware / local detector time.
+    void BeginWakeCapture(int64_t detected_us);
     void BeginListenPreRollCapture(int max_duration_ms = AUDIO_LISTEN_ARMING_PRE_ROLL_DURATION_MS);
-    void CancelListenPreRollCapture(bool clear_buffer = true);
-    /** Enqueue buffered pre-roll PCM for Opus encode/send. Returns queued duration in ms. */
-    int QueuePreRollToSendQueue(int duration_ms = AUDIO_PRE_ROLL_MAX_DURATION_MS);
+    void CancelListenPreRollCapture();
+    uint32_t BeginUplinkTurn(bool guard_wake);
+    bool IsUplinkStarting(uint32_t id);
+    bool CanSendUplink(uint32_t id);
+    bool FinishUplinkStart(uint32_t id, bool sent);
+    void CloseUplinkTurn();
+    void DropFailedUplink(uint32_t id);
 
     /**
      * Temporarily stop feeding AFE/wake-word while a long CPU/SPI job runs
@@ -171,10 +172,10 @@ public:
     /** tts stop 之后又来了音频：清掉结束标记，让后面的包继续播。 */
     void ContinuePlaybackStream();
     void AbortPlayback();
-    std::unique_ptr<AudioStreamPacket> PopPacketFromSendQueue();
+    std::unique_ptr<AudioStreamPacket> PopPacketFromSendQueue(uint32_t& turn);
     // frame_duration_ms: local OGG packet duration. Most prompts are 60 ms;
     // wait_music.ogg is 20 ms. Wrong values only skew buffer accounting.
-    void PlaySound(const std::string_view& sound, int frame_duration_ms = 60);
+    void PlaySound(const std::string_view& sound, int frame_duration_ms = 60, uint32_t wake_epoch = 0);
     /**
      * 只允许当前任务再送一次本地音（关机「再见」）。
      * 其它任务之后送来的语音直接丢掉。
@@ -226,8 +227,12 @@ private:
     std::deque<uint32_t> timestamp_queue_;
 
     // Pre-roll capture state (see BeginListenPreRollCapture)
-    std::deque<std::vector<int16_t>> audio_pre_roll_queue_;
-    size_t audio_pre_roll_samples_ = 0;
+    UplinkTurn uplink_turn_;
+    WakeLookahead wake_lookahead_;
+    UplinkPreRoll pre_roll_;
+    size_t pending_pre_roll_ = 0;
+    int64_t wake_cut_us_ = 0;
+    bool handoff_pending_ = false;
     bool audio_pre_roll_armed_ = false;
     int audio_pre_roll_max_duration_ms_ = AUDIO_PRE_ROLL_MAX_DURATION_MS;
 
@@ -237,6 +242,7 @@ private:
         int sample_rate;
         int frame_duration;
         uint32_t timestamp;
+        uint32_t wake_epoch;
         bool local;
     };
     static constexpr size_t kOpusPsramCapacity = 512 * 1024;
@@ -273,6 +279,10 @@ private:
     std::atomic<bool> speaking_command_{false};
     std::atomic<int64_t> barge_in_quiet_until_us_{0};
     std::atomic<bool> uplink_muted_{false};
+    // DSP changes run only on audio_input, between AFE feeds.
+    std::atomic<bool> speaking_aec_{false};
+    std::atomic<int64_t> ack_echo_until_us_{0};
+    bool feed_aec_active_ = false;
     std::mutex command_feed_mutex_;
     std::condition_variable command_feed_cv_;
     std::deque<std::vector<int16_t>> command_feed_queue_;
@@ -309,7 +319,7 @@ private:
      * blocking AFE fetch forever (avoids permanent AFE(FEED) full storms).
      */
     bool PushTaskToEncodeQueue(AudioTaskType type, std::vector<int16_t>&& pcm,
-                               bool wait = true, bool pre_roll = false);
+                               bool wait = true, int64_t captured_us = 0);
     void SetDecodeSampleRate(int sample_rate, int frame_duration);
     bool CanDecodeOpusLocked();
     std::unique_ptr<AudioStreamPacket> PopOpusPacketLocked();
@@ -317,7 +327,12 @@ private:
     bool PlaybackIdleLocked() const;
     void CheckAndUpdateAudioPowerState();
     std::vector<int16_t> ExtractMono16k(const std::vector<int16_t>& data) const;
-    void CapturePreRollPcm(std::vector<int16_t> mono, int min_keep_ms = 0);
+    void CapturePreRollPcm(std::vector<int16_t> mono, int64_t captured_us);
+    void ClearUplinkLocked();
+    void UpdateFeedAec(const std::vector<int16_t>& input);
+    int ack_mic_peak_ = 0;
+    int ack_ref_peak_ = 0;
+    unsigned ack_blocks_ = 0;
     void PushAecReference(const int16_t* pcm, size_t samples);
     void FillAecReference(int16_t* interleaved, size_t frames);
     void ResetAecReference();

@@ -2746,6 +2746,7 @@ private:
     }
 
     void TriggerVoiceWakeFromPulse() {
+        const int64_t detected_us = esp_timer_get_time();
         auto& app = Application::GetInstance();
         deepsleep_note_activity();
 
@@ -2762,12 +2763,12 @@ private:
         const auto state = app.GetDeviceState();
         if (state == kDeviceStateSpeaking) {
             ESP_LOGI(TAG, "Pulse wake interrupts TTS and enters listening");
-            app.BargeInFromExternalWake();
+            app.BargeInFromExternalWake(detected_us);
             return;
         }
         if (state == kDeviceStateListening) {
             ESP_LOGI(TAG, "Pulse wake in listening, restart turn");
-            app.BargeInFromExternalWake();
+            app.BargeInFromExternalWake(detected_us);
             return;
         }
         if (state != kDeviceStateIdle) {
@@ -2775,7 +2776,7 @@ private:
             return;
         }
         ESP_LOGI(TAG, "Pulse wake: request server-voice acknowledgement");
-        app.StartVoiceChatWithServerAck("在的");
+        app.StartVoiceChatWithServerAck("在的", detected_us);
     }
 
     void StartPulseWakeTask() {
