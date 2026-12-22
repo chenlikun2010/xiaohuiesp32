@@ -142,6 +142,11 @@ public:
     void EnableDeviceAec(bool enable);
     /** AFE 继续跑（AEC、唤醒词照常），只是不再编码上行。 */
     void SetUplinkMuted(bool muted) { uplink_muted_.store(muted, std::memory_order_relaxed); }
+    // Hold the current listen turn while the local wake acknowledgement plays.
+    // The server may already have received listen/start, but it must receive no
+    // microphone PCM until the prompt has drained.
+    void HoldUplinkForWakeAck();
+    bool ReleaseUplinkAfterWakeAck();
     // Reset all pending audio at the accepted hardware / local detector time.
     void BeginWakeCapture(int64_t detected_us);
     void BeginListenPreRollCapture(int max_duration_ms = AUDIO_LISTEN_ARMING_PRE_ROLL_DURATION_MS);
@@ -279,6 +284,7 @@ private:
     std::atomic<bool> speaking_command_{false};
     std::atomic<int64_t> barge_in_quiet_until_us_{0};
     std::atomic<bool> uplink_muted_{false};
+    std::atomic<bool> uplink_held_for_ack_{false};
     // DSP changes run only on audio_input, between AFE feeds.
     std::atomic<bool> speaking_aec_{false};
     std::atomic<int64_t> ack_playback_until_us_{0};

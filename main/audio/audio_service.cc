@@ -407,6 +407,35 @@ void AudioService::BeginWakeCapture(int64_t detected_us) {
              (unsigned)(held * OPUS_FRAME_DURATION_MS));
 }
 
+void AudioService::HoldUplinkForWakeAck() {
+    std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+    uplink_held_for_ack_.store(true, std::memory_order_release);
+    uplink_muted_.store(true, std::memory_order_release);
+    ack_playback_until_us_.store(0, std::memory_order_release);
+    ClearUplinkLocked();
+    ESP_LOGI(TAG, "[WAKEFIX] hold uplink until local ack drains");
+}
+
+bool AudioService::ReleaseUplinkAfterWakeAck() {
+    std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+    if (!uplink_held_for_ack_.load(std::memory_order_acquire) ||
+        ack_playback_until_us_.load(std::memory_order_acquire) == 0) {
+        return false;
+    }
+    uplink_held_for_ack_.store(false, std::memory_order_release);
+    uplink_muted_.store(false, std::memory_order_release);
+    ack_playback_until_us_.store(0, std::memory_order_release);
+    // Every frame captured while the local acknowledgement was audible is
+    // contaminated by the speaker echo. Never replay that period as pre-roll.
+    pre_roll_.Clear();
+    pending_pre_roll_ = 0;
+    audio_pre_roll_armed_ = false;
+    audio_pre_roll_max_duration_ms_ = AUDIO_PRE_ROLL_MAX_DURATION_MS;
+    audio_queue_cv_.notify_all();
+    ESP_LOGI(TAG, "[WAKEFIX] local ack drained, resume uplink");
+    return true;
+}
+
 uint32_t AudioService::BeginUplinkTurn(bool guard_wake) {
     size_t frames = 0;
     uint32_t id;
@@ -418,7 +447,7 @@ uint32_t AudioService::BeginUplinkTurn(bool guard_wake) {
         // Only an explicit wake or button may forward pre-roll. The transition
         // from TTS to normal listening must never replay a previous utterance.
         handoff_pending_ = audio_pre_roll_armed_ && !uplink_muted_.load(std::memory_order_relaxed);
-        if (audio_pre_roll_armed_) {
+        if (audio_pre_roll_armed_ && !uplink_held_for_ack_.load(std::memory_order_acquire)) {
             pre_roll_.DiscardBefore(wake_cut_us_);
             frames = pre_roll_.Drain(SamplesForDurationMs(audio_pre_roll_max_duration_ms_),
                 kOpusFrameSamples, [&](std::vector<int16_t>&& pcm) {
@@ -430,12 +459,16 @@ uint32_t AudioService::BeginUplinkTurn(bool guard_wake) {
                     audio_encode_queue_.push_back(std::move(task));
                 });
             pending_pre_roll_ = frames;
-        } else {
+        } else if (!audio_pre_roll_armed_) {
             pre_roll_.Clear();
         }
-        audio_pre_roll_armed_ = false;
-        audio_pre_roll_max_duration_ms_ = AUDIO_PRE_ROLL_MAX_DURATION_MS;
-        uplink_muted_.store(false, std::memory_order_relaxed);
+        if (!uplink_held_for_ack_.load(std::memory_order_acquire)) {
+            audio_pre_roll_armed_ = false;
+            audio_pre_roll_max_duration_ms_ = AUDIO_PRE_ROLL_MAX_DURATION_MS;
+        }
+        if (!uplink_held_for_ack_.load(std::memory_order_acquire)) {
+            uplink_muted_.store(false, std::memory_order_relaxed);
+        }
         audio_queue_cv_.notify_all();
     }
     ESP_LOGI(TAG, "[WAKEFIX] begin turn=%u pre_roll_ms=%u guard_ms=%u",
@@ -834,7 +867,8 @@ void AudioService::OpusCodecTask() {
                 {
                     std::lock_guard<std::mutex> guard(audio_queue_mutex_);
                     // Encoding ran unlocked. A new wake may have closed this turn.
-                    if (!uplink_turn_.CanQueue() || task->generation != uplink_turn_.Id()) continue;
+                    if (uplink_held_for_ack_.load(std::memory_order_acquire) ||
+                        !uplink_turn_.CanQueue() || task->generation != uplink_turn_.Id()) continue;
                     audio_send_queue_.push_back(std::move(packet));
                     completed_voice = wake_lookahead_.Push(task->vad_speech);
                     ready = uplink_turn_.CanSend() && wake_lookahead_.Ready(audio_send_queue_.size());
@@ -881,6 +915,11 @@ bool AudioService::PushTaskToEncodeQueue(AudioTaskType type, std::vector<int16_t
 
     std::unique_lock<std::mutex> lock(audio_queue_mutex_);
     if (type == kAudioTaskTypeEncodeToSendQueue) {
+        if (uplink_held_for_ack_.load(std::memory_order_acquire)) {
+            // Do not cache microphone PCM during local "在的" playback. The
+            // speaker echo must never be released into the next ASR turn.
+            return true;
+        }
         if (!uplink_turn_.CanQueue() || uplink_muted_.load(std::memory_order_relaxed)) {
             if (audio_pre_roll_armed_) {
                 pre_roll_.Push(std::move(task->pcm),

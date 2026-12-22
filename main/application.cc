@@ -783,6 +783,7 @@ void Application::Start() {
         xEventGroupSetBits(event_group_, MAIN_EVENT_VAD_CHANGE);
     };
     callbacks.on_playback_drained = [this]() {
+        audio_service_.ReleaseUplinkAfterWakeAck();
         const bool was_waiting = tts_waiting_for_drain_.exchange(false);
         Schedule([this, was_waiting]() {
             if (wait_cue_active_.load(std::memory_order_relaxed)) {
@@ -3056,6 +3057,7 @@ bool Application::AcceptWakeSource(uint32_t& epoch, const char* source, int64_t 
             // Both GPIO9 and MultiNet have exactly this one cut point.
             epoch = ++wake_epoch_;
             audio_service_.BeginWakeCapture(detected_us);
+            audio_service_.HoldUplinkForWakeAck();
             ack_epoch_.store(0, std::memory_order_relaxed);
             pending_wake_stt_.store(epoch, std::memory_order_release);
             // Start the duplicate-ack mute before opening the channel: the
