@@ -2,7 +2,8 @@
 
 #include <string_view>
 
-// Only used for the first transcript in the local acknowledgement window.
+// Only used for the first transcript after an accepted wake. Cloud STT can
+// deliver the local acknowledgement echo after the short audible guard ends.
 // A bare 我在 can start a location sentence, so require an actual boundary.
 namespace wake_echo {
 using Text = std::string_view;

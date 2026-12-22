@@ -703,7 +703,7 @@ void Application::Start() {
     APP_BOOT_TRACE("TRACE: before audio_service Initialize\n");
     audio_service_.Initialize(codec);
     APP_BOOT_TRACE("TRACE: after audio_service Initialize\n");
-    ESP_LOGI(TAG, "[WAKEFIX] loadcue-r2 guarded re-wake, ordered uplink, prompt AEC");
+    ESP_LOGI(TAG, "[WAKEFIX] loadcue-r3 ack-echo cleanup, scheduled prompt AEC");
     APP_BOOT_TRACE("TRACE: before audio_service Start\n");
     audio_service_.Start();
     APP_BOOT_TRACE("TRACE: after audio_service Start\n");
@@ -1196,7 +1196,7 @@ void Application::Start() {
                     now - last_wake_source_us_.load() < 20000000LL;
                 if (!tool_result && in_turn) {
                     const auto command = wake_echo::Command(stt_echo_text,
-                        now < local_ack_guard_until_us_.load());
+                        in_turn);
                     if (command.size() != stt_echo_text.size()) {
                         ESP_LOGI(TAG, "[WAKEFIX] STT trimmed epoch=%u prefix_bytes=%u",
                             (unsigned)wake, (unsigned)(stt_echo_text.size() - command.size()));

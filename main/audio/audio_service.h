@@ -281,7 +281,7 @@ private:
     std::atomic<bool> uplink_muted_{false};
     // DSP changes run only on audio_input, between AFE feeds.
     std::atomic<bool> speaking_aec_{false};
-    std::atomic<int64_t> ack_echo_until_us_{0};
+    std::atomic<int64_t> ack_playback_until_us_{0};
     bool feed_aec_active_ = false;
     std::mutex command_feed_mutex_;
     std::condition_variable command_feed_cv_;

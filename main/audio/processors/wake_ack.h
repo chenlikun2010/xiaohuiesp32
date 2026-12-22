@@ -12,6 +12,22 @@ inline bool Active(bool speaking, int64_t now_us, int64_t until_us) {
     return speaking || now_us < until_us;
 }
 
+// Output drivers can queue PCM faster than it reaches the speaker. Advance a
+// playback clock by the submitted PCM duration so reference cancellation stays
+// enabled through the queued prompt, then retain the acoustic tail separately.
+inline int64_t SchedulePlaybackEnd(int64_t now_us, int64_t previous_end_us,
+                                   size_t samples, int sample_rate) {
+    if (samples == 0 || sample_rate <= 0) {
+        return std::max(now_us, previous_end_us);
+    }
+    const int64_t duration_us = static_cast<int64_t>(samples) * 1000000 / sample_rate;
+    return std::max(now_us, previous_end_us) + duration_us;
+}
+
+inline bool EchoWindowActive(bool speaking, int64_t now_us, int64_t playback_end_us) {
+    return Active(speaking, now_us, playback_end_us + kTailUs);
+}
+
 // Reduce only the spoken acknowledgement at higher volume. Do not adjust
 // codec settings, the gain of the near-end voice or any other sound.
 inline bool Prepare(std::vector<int16_t>& pcm, int volume) {

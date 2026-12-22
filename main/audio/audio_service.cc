@@ -502,7 +502,8 @@ void AudioService::ClearUplinkLocked() {
 void AudioService::CapturePreRollPcm(std::vector<int16_t> mono, int64_t captured_us) {
     std::lock_guard<std::mutex> lock(audio_queue_mutex_);
     if (uplink_muted_.load(std::memory_order_relaxed) ||
-        captured_us < ack_echo_until_us_.load(std::memory_order_acquire)) return;
+        wake_ack::EchoWindowActive(false, captured_us,
+            ack_playback_until_us_.load(std::memory_order_acquire))) return;
     if (uplink_turn_.CanQueue()) {
         // A final idle read may straddle the switch to AFE. The same input
         // task feeds both paths, so this comes before its first live frame.
@@ -660,17 +661,27 @@ void AudioService::AudioOutputTask() {
         if (output_cut_.load(std::memory_order_acquire)) {
             continue;
         }
+        const int rate = codec_->output_sample_rate();
+        uint32_t chunk_ms = 0;
+        if (rate > 0 && !task->pcm.empty()) {
+            chunk_ms = static_cast<uint32_t>(static_cast<uint64_t>(task->pcm.size()) * 1000 / rate);
+        }
         // Only tagged acknowledgement PCM extends the reference window.
-        // Queuing an OGG, an unrelated local sound or a drain callback cannot
-        // start or end another wake's protection.
+        // Schedule by the full PCM duration, including its silent tail. Codec
+        // writes can enqueue DMA faster than playback, so a fixed 300 ms from
+        // the last write ends AEC before the queued acknowledgement finishes.
+        // Unrelated prompts and drain callbacks cannot extend this window.
         const bool ack_voice = task->wake_epoch != 0 &&
             wake_ack::Prepare(task->pcm, codec_->output_volume());
         {
             std::lock_guard<std::mutex> generation_lock(audio_queue_mutex_);
             if (task->generation != playback_generation_) continue;
-            if (ack_voice) {
-                ack_echo_until_us_.store(esp_timer_get_time() + wake_ack::kTailUs,
-                                         std::memory_order_release);
+            if (task->wake_epoch != 0) {
+                const int64_t now_us = esp_timer_get_time();
+                const int64_t previous_end = ack_playback_until_us_.load(std::memory_order_relaxed);
+                ack_playback_until_us_.store(
+                    wake_ack::SchedulePlaybackEnd(now_us, previous_end, task->pcm.size(), rate),
+                    std::memory_order_release);
             }
         }
         codec_->OutputData(task->pcm);
@@ -680,10 +691,7 @@ void AudioService::AudioOutputTask() {
                      (unsigned)submitted_epoch, codec_->output_volume());
         }
         PushAecReference(task->pcm.data(), task->pcm.size());
-        const int rate = codec_->output_sample_rate();
-        uint32_t chunk_ms = 0;
-        if (rate > 0 && !task->pcm.empty()) {
-            chunk_ms = static_cast<uint32_t>(static_cast<uint64_t>(task->pcm.size()) * 1000 / rate);
+        if (chunk_ms > 0) {
             playback_output_ms_.fetch_add(chunk_ms, std::memory_order_relaxed);
         }
 
@@ -1620,12 +1628,12 @@ void AudioService::EnableDeviceAec(bool enable) {
 void AudioService::UpdateFeedAec(const std::vector<int16_t>& input) {
 #if CONFIG_USE_DEVICE_AEC
     const int64_t now = esp_timer_get_time();
-    const int64_t until = ack_echo_until_us_.load(std::memory_order_acquire);
+    const int64_t until = ack_playback_until_us_.load(std::memory_order_acquire);
     const bool speaking = speaking_aec_.load(std::memory_order_acquire);
-    const bool enable = codec_->input_reference() && wake_ack::Active(speaking, now, until);
+    const bool enable = codec_->input_reference() && wake_ack::EchoWindowActive(speaking, now, until);
     // One diagnostic line per prompt. No PCM or user transcript is stored.
     const int channels = codec_->input_channels();
-    if (now < until && channels >= 3) {
+    if (wake_ack::EchoWindowActive(false, now, until) && channels >= 3) {
         for (size_t i = 0; i + 2 < input.size(); i += channels) {
             ack_mic_peak_ = std::max(ack_mic_peak_, std::abs(static_cast<int>(input[i])));
             ack_ref_peak_ = std::max(ack_ref_peak_, std::abs(static_cast<int>(input[i + 2])));
