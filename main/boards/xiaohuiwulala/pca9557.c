@@ -23,6 +23,7 @@ static const char *TAG = "fca9555";
 #define PCA9557_REG_OUTPUT      0x02
 #define PCA9557_REG_POLARITY    0x04
 #define PCA9557_REG_CONFIG      0x06
+#define PCA9557_LEGACY_ADDR     0x19
 
 /**
  * 输出位写 0。P03/P06 悬空，保持输入。P07 是电源键输入。
@@ -59,6 +60,7 @@ static SemaphoreHandle_t s_i2c_mutex;
 static TaskHandle_t s_input_poll_task;
 static bool s_int_armed;
 static bool s_initialized;
+static bool s_legacy;
 static bool s_external_bus;   /* ?????????????????????????*/
 static uint16_t s_input_cache;
 static bool s_input_cache_valid;
@@ -133,18 +135,64 @@ static esp_err_t pca9557_i2c_recover(const char *reason)
     return err;
 }
 
+// Keep the board API in FCA9555 bit order. The 8-bit board has different
+// volume and battery pins, and uses GPIO14 for LCD reset instead of INT.
+static const struct {
+    pca9557_pin_t logical;
+    uint8_t physical;
+} s_legacy_pins[] = {
+    {PCA9557_PIN_INDICATOR, 2},
+    {PCA9557_PIN_BATTERY_PWR, 4},
+    {PCA9557_PIN_VOL_UP, 5},
+    {PCA9557_PIN_VOL_DOWN, 6},
+    {PCA9557_PIN_POWER_KEY, 7},
+};
+
 static esp_err_t pca9557_read_reg_once(uint8_t reg, uint16_t *value)
 {
     uint8_t raw[2] = {0, 0};
-    esp_err_t err = i2c_master_transmit_receive(s_dev, &reg, 1, raw, sizeof(raw), PCA9557_I2C_TIMEOUT_MS);
-    if (err == ESP_OK) {
+    const uint8_t address = s_legacy ? reg / 2 : reg;
+    esp_err_t err = i2c_master_transmit_receive(s_dev, &address, 1, raw,
+                                               s_legacy ? 1 : sizeof(raw), PCA9557_I2C_TIMEOUT_MS);
+    if (err != ESP_OK) {
+        return err;
+    }
+    if (!s_legacy) {
         *value = (uint16_t)raw[0] | ((uint16_t)raw[1] << 8);
+        return ESP_OK;
+    }
+    // Absent active-low inputs read as released. Unmapped config/output
+    // bits retain the logical defaults used by register verification.
+    *value = reg == PCA9557_REG_INPUT ? UINT16_MAX :
+             reg == PCA9557_REG_CONFIG ? PCA9557_REG_CONFIG_INIT :
+             reg == PCA9557_REG_OUTPUT ? PCA9557_OUTPUT_INIT : 0;
+    for (size_t i = 0; i < sizeof(s_legacy_pins) / sizeof(s_legacy_pins[0]); ++i) {
+        const uint16_t bit = 1U << s_legacy_pins[i].logical;
+        *value &= (uint16_t)~bit;
+        if (raw[0] & (1U << s_legacy_pins[i].physical)) {
+            *value |= bit;
+        }
     }
     return err;
 }
 
 static esp_err_t pca9557_write_reg_once(uint8_t reg, uint16_t value)
 {
+    if (s_legacy) {
+        // IO1 drives the active-low fill light and defaults to off.
+        uint8_t buf[2] = {reg / 2, 0};
+        if (reg == PCA9557_REG_CONFIG) {
+            buf[1] = (1U << 0) | (1U << 3);
+        } else if (reg == PCA9557_REG_OUTPUT) {
+            buf[1] = 1U << 1;
+        }
+        for (size_t i = 0; i < sizeof(s_legacy_pins) / sizeof(s_legacy_pins[0]); ++i) {
+            if (value & (1U << s_legacy_pins[i].logical)) {
+                buf[1] |= 1U << s_legacy_pins[i].physical;
+            }
+        }
+        return i2c_master_transmit(s_dev, buf, sizeof(buf), PCA9557_I2C_TIMEOUT_MS);
+    }
     uint8_t buf[3] = {reg, (uint8_t)value, (uint8_t)(value >> 8)};
     return i2c_master_transmit(s_dev, buf, sizeof(buf), PCA9557_I2C_TIMEOUT_MS);
 }
@@ -295,8 +343,10 @@ static esp_err_t pca9557_arm_int(void)
 static void pca9557_input_poll_task(void *arg)
 {
     (void)arg;
-    const bool use_irq = pca9557_arm_int() == ESP_OK;
-    if (!use_irq) {
+    const bool use_irq = !s_legacy && pca9557_arm_int() == ESP_OK;
+    if (s_legacy) {
+        ESP_LOGI(TAG, "PCA9557 key polling");
+    } else if (!use_irq) {
         ESP_LOGW(TAG, "GPIO%d interrupt unavailable, fall back to slow read",
                  EXT_IO_INT_GPIO);
     } else {
@@ -321,7 +371,7 @@ static void pca9557_input_poll_task(void *arg)
             if (!s_initialized) {
                 wait = pdMS_TO_TICKS(PCA9557_AUTO_RECOVER_MS);
             } else if (!use_irq) {
-                wait = pdMS_TO_TICKS(100);
+                wait = s_legacy ? PCA9557_POLL_DELAY_TICKS : pdMS_TO_TICKS(100);
             } else {
                 wait = pdMS_TO_TICKS(500);
             }
@@ -467,6 +517,7 @@ static const char *pca9557_known_dev(uint8_t addr)
 {
     switch (addr) {
     case 0x18: return "ES8311";
+    case PCA9557_LEGACY_ADDR: return "PCA9557";
     case 0x20: return "FCA9555";
     case 0x41: return "ES7210";
     default:   return "";
@@ -573,6 +624,7 @@ static bool pca9557_pin_is_output(pca9557_pin_t pin)
 
 static esp_err_t pca9557_add_device(i2c_master_bus_handle_t bus, const pca9557_config_t *cfg)
 {
+    s_legacy = cfg->i2c_addr == PCA9557_LEGACY_ADDR;
     i2c_device_config_t dev_cfg = {
         .dev_addr_length = I2C_ADDR_BIT_LEN_7,
         .device_address = cfg->i2c_addr,
@@ -667,9 +719,9 @@ static esp_err_t pca9557_hw_init_registers(const pca9557_config_t *cfg)
     s_output_cache = out_rb;
     s_output_cache_valid = true;
     s_io7_saw_high = (inp_rb & (1U << PCA9557_PIN_POWER_KEY)) != 0;
-    ESP_LOGI(TAG, "FCA9555 init ok, addr=0x%02X, scl=%d, sda=%d, i2c=%luHz, int=GPIO%d",
-             cfg->i2c_addr, cfg->scl_gpio, cfg->sda_gpio,
-             (unsigned long)cfg->i2c_freq_hz, EXT_IO_INT_GPIO);
+    ESP_LOGI(TAG, "%s init ok, addr=0x%02X, scl=%d, sda=%d, i2c=%luHz",
+             s_legacy ? "PCA9557" : "FCA9555", cfg->i2c_addr, cfg->scl_gpio, cfg->sda_gpio,
+             (unsigned long)cfg->i2c_freq_hz);
     pca9557_dump_status("init_done");
     return ESP_OK;
 }
@@ -731,15 +783,20 @@ esp_err_t pca9557_init_with_bus(i2c_master_bus_handle_t bus, const pca9557_confi
     s_bus = bus;
     s_external_bus = true;
     s_active_cfg = *cfg;
+    if (cfg->i2c_addr == PCA9557_I2C_ADDR_DEFAULT &&
+        i2c_master_probe(bus, cfg->i2c_addr, PCA9557_I2C_TIMEOUT_MS) != ESP_OK &&
+        i2c_master_probe(bus, PCA9557_LEGACY_ADDR, PCA9557_I2C_TIMEOUT_MS) == ESP_OK) {
+        s_active_cfg.i2c_addr = PCA9557_LEGACY_ADDR;
+    }
     s_active_cfg_valid = true;
 
-    esp_err_t err = pca9557_add_device(bus, cfg);
+    esp_err_t err = pca9557_add_device(bus, &s_active_cfg);
     if (err != ESP_OK) {
         pca9557_cleanup_dev();
         return err;
     }
 
-    err = pca9557_hw_init_registers(cfg);
+    err = pca9557_hw_init_registers(&s_active_cfg);
     if (err != ESP_OK) {
         if (s_bus) {
             pca9557_i2c_scan(s_bus);
@@ -793,7 +850,7 @@ esp_err_t pca9557_init(const pca9557_config_t *cfg)
             continue;
         }
 
-        err = pca9557_hw_init_registers(cfg);
+        err = pca9557_hw_init_registers(&s_active_cfg);
         if (err == ESP_OK) {
             return ESP_OK;
         }
@@ -809,6 +866,11 @@ esp_err_t pca9557_init(const pca9557_config_t *cfg)
 bool pca9557_is_initialized(void)
 {
     return s_initialized;
+}
+
+bool pca9557_has_fca9555(void)
+{
+    return s_initialized && !s_legacy;
 }
 
 esp_err_t pca9557_deinit(void)
@@ -904,6 +966,9 @@ esp_err_t pca9557_set_level(pca9557_pin_t pin, bool level)
     ESP_RETURN_ON_FALSE(pca9557_pin_valid(pin), ESP_ERR_INVALID_ARG, TAG, "invalid pin");
     ESP_RETURN_ON_FALSE(pca9557_pin_is_output(pin), ESP_ERR_INVALID_ARG, TAG, "pin is input only");
 
+    if (s_legacy && pin != PCA9557_PIN_INDICATOR && pin != PCA9557_PIN_BATTERY_PWR) {
+        return ESP_ERR_NOT_SUPPORTED;
+    }
     uint16_t mask = (uint16_t)(1U << pin);
     return pca9557_update_output(mask, level ? mask : 0);
 }
@@ -1250,6 +1315,7 @@ bool pca9557_is_i2c_paused(void) { return false; }
 void pca9557_set_poll_quiet(bool quiet) { (void)quiet; }
 bool pca9557_is_poll_quiet(void) { return false; }
 bool pca9557_is_initialized(void) { return false; }
+bool pca9557_has_fca9555(void) { return false; }
 esp_err_t pca9557_deinit(void) { return ESP_OK; }
 esp_err_t pca9557_set_level(pca9557_pin_t pin, bool level) { (void)pin; (void)level; return ESP_ERR_NOT_SUPPORTED; }
 esp_err_t pca9557_get_level(pca9557_pin_t pin, bool *level) { (void)pin; if (level) *level = false; return ESP_ERR_NOT_SUPPORTED; }

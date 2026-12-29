@@ -659,17 +659,43 @@ void AudioService::AudioInputTask() {
     ESP_LOGW(TAG, "Audio input task stopped");
 }
 
+extern const uint8_t reply_pcm[] asm("_binary_reply_cue_pcm_start");
+extern const uint8_t reply_pcm_end[] asm("_binary_reply_cue_pcm_end");
+
 void AudioService::AudioOutputTask() {
     uint32_t submitted_epoch = 0;
     while (true) {
         std::unique_lock<std::mutex> lock(audio_queue_mutex_);
-        audio_queue_cv_.wait(lock, [this]() { return !audio_playback_queue_.empty() || service_stopped_; });
+        audio_queue_cv_.wait(lock, [this]() { return cue_end_ || !audio_playback_queue_.empty() || service_stopped_; });
         if (service_stopped_) {
             break;
         }
 
-        auto task = std::move(audio_playback_queue_.front());
-        audio_playback_queue_.pop_front();
+        const bool cue = cue_end_ != 0;
+        std::unique_ptr<AudioTask> task;
+        if (cue) {
+            // Use the same I2S writer. Fade over 60 ms once decoded speech is ready.
+            constexpr size_t fade_out = 960;
+            constexpr size_t fade_in = 320;
+            if (!audio_playback_queue_.empty()) {
+                cue_end_ = std::min(cue_end_, cue_position_ + fade_out);
+            }
+            task = std::make_unique<AudioTask>();
+            task->generation = playback_generation_;
+            task->local = true;
+            const size_t count = std::min<size_t>(320, cue_end_ - cue_position_);
+            task->pcm.resize(count);
+            memcpy(task->pcm.data(), reply_pcm + 2 * (cue_source_offset_ + cue_position_), count * 2);
+            for (auto& sample : task->pcm) {
+                const size_t attack_gain = std::min(cue_position_, fade_in) * fade_out / fade_in;
+                const int gain = std::min(attack_gain, cue_end_ - ++cue_position_);
+                sample = sample * gain / static_cast<int>(fade_out);
+            }
+            if (cue_position_ == cue_end_) cue_end_ = 0;
+        } else {
+            task = std::move(audio_playback_queue_.front());
+            audio_playback_queue_.pop_front();
+        }
         audio_queue_cv_.notify_all();
         lock.unlock();
 
@@ -724,8 +750,14 @@ void AudioService::AudioOutputTask() {
                      (unsigned)submitted_epoch, codec_->output_volume());
         }
         PushAecReference(task->pcm.data(), task->pcm.size());
+        if (cue) {
+            last_output_time_ = std::chrono::steady_clock::now();
+            continue; // No reply timing, underrun or drain accounting for the cue.
+        }
         if (chunk_ms > 0) {
-            playback_output_ms_.fetch_add(chunk_ms, std::memory_order_relaxed);
+            if (playback_output_ms_.fetch_add(chunk_ms, std::memory_order_relaxed) == 0) {
+                ESP_LOGI(TAG, "[LATENCY] first PCM submitted to codec");
+            }
         }
 
         /* Update the last output time */
@@ -754,10 +786,10 @@ void AudioService::AudioOutputTask() {
                 // Network underrun: refill to the rebuffer watermark before resuming,
                 // avoiding repeated 60 ms on/off fragments.
                 playback_started_ = false;
-                const bool long_playback = LongPlaybackLocked(now_us);
+                const bool long_playback = now_us < long_playback_armed_until_us_;
                 playback_resume_buffer_ms_ = long_playback
                     ? std::max(playback_startup_buffer_ms_, LONG_PLAYBACK_REBUFFER_MS)
-                    : playback_startup_buffer_ms_;
+                    : std::min(360, playback_startup_buffer_ms_);
                 ESP_LOGW(TAG, "Playback underrun, rebuffering to %d ms%s",
                          playback_resume_buffer_ms_, long_playback ? " (long playback)" : "");
 #else
@@ -1067,7 +1099,7 @@ bool AudioService::PushPacketToDecodeQueue(std::unique_ptr<AudioStreamPacket> pa
     return true;
 }
 
-void AudioService::BeginPlaybackStream(int startup_buffer_ms) {
+void AudioService::BeginPlaybackStream(int startup_buffer_ms, bool reply_cue) {
     std::lock_guard<std::mutex> lock(audio_queue_mutex_);
     playback_stream_ended_ = false;
 #if !ENABLE_PLAYBACK_STARTUP_BUFFER_DELAY
@@ -1081,6 +1113,14 @@ void AudioService::BeginPlaybackStream(int startup_buffer_ms) {
         : 0;
     if (playback_startup_buffer_ms_ > 0 && LongPlaybackLocked(esp_timer_get_time())) {
         playback_resume_buffer_ms_ = std::max(playback_startup_buffer_ms_, LONG_PLAYBACK_STARTUP_MS);
+    }
+    if (reply_cue && codec_->output_sample_rate() == 16000) {
+        constexpr size_t kMaxReplyCueSamples = 7680;  // 480 ms at 16 kHz.
+        const size_t source_samples = static_cast<size_t>(reply_pcm_end - reply_pcm) / 2;
+        cue_position_ = 0;
+        cue_end_ = std::min(kMaxReplyCueSamples, source_samples);
+        cue_source_offset_ = (source_samples - cue_end_) / 2;
+        ESP_LOGI(TAG, "Local reply cue, independent PCM");
     }
     ESP_LOGI(TAG, "Playback stream begin, startup buffer=%d ms", playback_resume_buffer_ms_);
     audio_queue_cv_.notify_all();
@@ -1124,6 +1164,7 @@ void AudioService::EndPlaybackStream() {
     {
         std::lock_guard<std::mutex> lock(audio_queue_mutex_);
         playback_stream_ended_ = true;
+        if (PlaybackIdleLocked()) cue_end_ = 0;
         drained = PlaybackIdleLocked();
         ESP_LOGI(TAG, "Playback stream end, buffered=%d ms packets=%u",
                  opus_buffered_duration_ms_, static_cast<unsigned>(opus_meta_count_));
@@ -1144,6 +1185,7 @@ void AudioService::ContinuePlaybackStream() {
 void AudioService::AbortPlayback() {
     {
         std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+        cue_end_ = 0;
         playback_generation_++;
         opus_decoder_->ResetState();
         timestamp_queue_.clear();
@@ -1453,7 +1495,7 @@ void AudioService::SpeakingCommandTask() {
     }
 }
 
-void AudioService::EnableSpeakingCommand(bool enable) {
+void AudioService::EnableSpeakingCommand(bool enable, bool during_reply) {
 #if CONFIG_USE_CUSTOM_WAKE_WORD
     if (wake_word_ == nullptr) {
         return;
@@ -1470,7 +1512,7 @@ void AudioService::EnableSpeakingCommand(bool enable) {
             command_hot_until_us_ = 0;
             command_level_ = WakeWordLevel{};
         }
-        wake_word_->SetPlaybackMode(false);
+        wake_word_->SetDetectionMode(WakeWordMode::Standby);
         if ((xEventGroupGetBits(event_group_) & AS_EVENT_WAKE_WORD_RUNNING) == 0) {
             wake_word_->Stop();
         } else {
@@ -1499,13 +1541,14 @@ void AudioService::EnableSpeakingCommand(bool enable) {
         command_was_hot_ = false;
         command_hot_until_us_ = 0;
     }
-    wake_word_->SetPlaybackMode(true);
+    wake_word_->SetDetectionMode(during_reply ? WakeWordMode::ReplyPlayback : WakeWordMode::Listening);
     wake_word_->Start();
     wake_word_->Reset();
     speaking_command_.store(true);
     ESP_LOGI(TAG, "Speaking barge-in only on wake word");
 #else
     (void)enable;
+    (void)during_reply;
 #endif
 }
 
@@ -1840,6 +1883,7 @@ void AudioService::CutOutput() {
     output_cut_.store(true, std::memory_order_release);
     {
         std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+        cue_end_ = 0;
         playback_generation_++;
         if (opus_decoder_ != nullptr) {
             opus_decoder_->ResetState();
@@ -1862,6 +1906,7 @@ void AudioService::CutOutput() {
 
 void AudioService::ResetDecoder() {
     std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+    cue_end_ = 0;
     playback_generation_++;
     opus_decoder_->ResetState();
     timestamp_queue_.clear();

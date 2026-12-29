@@ -99,16 +99,25 @@ void CustomWakeWord::Reset() {
     }
 }
 
-void CustomWakeWord::SetPlaybackMode(bool playback) {
+// The reply can leak through AEC. Keep the higher threshold local to playback.
+static constexpr float kReplyWakeThreshold = 0.05f;
+
+void CustomWakeWord::SetDetectionMode(WakeWordMode mode) {
     std::lock_guard<std::mutex> lock(detect_mutex_);
-    if (multinet_ == nullptr || multinet_model_data_ == nullptr || playback_mode_ == playback) {
+    if (multinet_ == nullptr || multinet_model_data_ == nullptr || detection_mode_ == mode) {
         return;
     }
-    playback_mode_ = playback;
-    // 播放中回声会压低得分。前端已经做高通+噪声底 AGC，这里再略降一点。
-    const float threshold = playback ? std::min(threshold_, 0.025f) : threshold_;
+    detection_mode_ = mode;
+    float threshold = threshold_;
+    if (mode == WakeWordMode::ReplyPlayback) {
+        threshold = kReplyWakeThreshold;
+    } else if (mode == WakeWordMode::Listening) {
+        threshold = std::min(threshold_, 0.025f);
+    }
+    pending_.clear();
+    multinet_->clean(multinet_model_data_);
     multinet_->set_det_threshold(multinet_model_data_, threshold);
-    ESP_LOGI(TAG, "Wake word threshold %.2f%s", threshold, playback ? " (playback)" : "");
+    ESP_LOGI(TAG, "Wake word threshold %.3f (mode=%d)", threshold, static_cast<int>(mode));
 }
 
 void CustomWakeWord::Feed(const std::vector<int16_t>& data) {
@@ -171,6 +180,13 @@ bool CustomWakeWord::ConsumeFrame(const std::vector<int16_t>& frame,
     }
     if (mn_state == ESP_MN_STATE_DETECTED) {
         esp_mn_results_t* mn_result = multinet_->get_results(multinet_model_data_);
+        if (detection_mode_ == WakeWordMode::ReplyPlayback &&
+            !(mn_result->prob[0] >= kReplyWakeThreshold)) {
+            ESP_LOGD(TAG, "Ignored low-confidence playback wake word: %.6f", mn_result->prob[0]);
+            multinet_->clean(multinet_model_data_);
+            pending_.clear();
+            return true;
+        }
         ESP_LOGI(TAG, "Custom wake word detected: command_id=%d, string=%s, prob=%f",
                  mn_result->command_id[0], mn_result->string, mn_result->prob[0]);
         if (mn_result->command_id[0] == 1) {

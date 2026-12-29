@@ -26,7 +26,7 @@ public:
     void Feed(const std::vector<int16_t>& data);
     void FeedMono(const std::vector<int16_t>& data) override;
     void Reset() override;
-    void SetPlaybackMode(bool playback) override;
+    void SetDetectionMode(WakeWordMode mode) override;
     void OnWakeWordDetected(std::function<void(const std::string& wake_word)> callback);
     void Start();
     void Stop();
@@ -42,7 +42,7 @@ private:
     srmodel_list_t *models_ = nullptr;
     char* mn_name_ = nullptr;
     float threshold_ = 0.04f;
-    bool playback_mode_ = false;
+    WakeWordMode detection_mode_ = WakeWordMode::Standby;
  
     std::function<void(const std::string& wake_word)> wake_word_detected_callback_;
     AudioCodec* codec_ = nullptr;

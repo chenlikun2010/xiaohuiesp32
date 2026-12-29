@@ -383,6 +383,9 @@ void Application::ToggleChatState() {
 
     if (device_state_ == kDeviceStateIdle) {
         Schedule([this]() {
+            if (device_state_ != kDeviceStateIdle) {
+                return;
+            }
             NoteUserWake();
             CancelPendingIdle();
             audio_service_.BeginListenPreRollCapture();
@@ -392,10 +395,19 @@ void Application::ToggleChatState() {
                     audio_service_.CancelListenPreRollCapture();
                     Board::GetInstance().SetCellularLowPower(false);
                     Board::GetInstance().OnServerUnreachable();
+                    ESP_LOGW(TAG, "Chat key connect failed, back to idle");
+                    SetDeviceState(kDeviceStateIdle);
                     return;
                 }
             }
             SetListeningMode(PrepareListeningModeForChat());
+        });
+    } else if (device_state_ == kDeviceStateConnecting) {
+        Schedule([this]() {
+            if (device_state_ == kDeviceStateConnecting) {
+                audio_service_.CancelListenPreRollCapture();
+                SetDeviceState(kDeviceStateIdle);
+            }
         });
     } else if (device_state_ == kDeviceStateSpeaking) {
         Schedule([this]() {
@@ -444,6 +456,7 @@ void Application::StartListening() {
                 if (!protocol_->OpenAudioChannel()) {
                     audio_service_.CancelListenPreRollCapture();
                     Board::GetInstance().OnServerUnreachable();
+                    SetDeviceState(kDeviceStateIdle);
                     return;
                 }
             }
@@ -765,12 +778,14 @@ void Application::Start() {
                 if (speech_ms > 60000) speech_ms = 60000;
             }
             last_vad_speech_ms_.store(speech_ms, std::memory_order_relaxed);
+            if (speech_ms > 0) {
+                last_local_vad_stop_us_.store(esp_timer_get_time(), std::memory_order_relaxed);
+            }
             time_t current_time = time(NULL);
             time_delta = current_time - vad_true_time;
             // 说满 2 秒才把 10 秒倒计时清零。短促噪音不能让聆听一直不结束。
-            if (time_delta >= 2) {
-                listen_sleep_count_ = 0;
-                listen_vad_pause_seconds_ = 0;
+            if (speech_ms >= 2000 && device_state_ == kDeviceStateListening) {
+                listen_activity_pending_.store(true);
             }
             if (time_delta >= 1) {
                 time_count_long++;
@@ -1070,8 +1085,8 @@ void Application::Start() {
                     audio_service_.ContinuePlaybackStream();
                 } else {
                     audio_service_.ResetDecoder();
-                    // TTS startup/rebuffer watermark: 240ms (4 packets) preserves smoothness without large delay
-                    audio_service_.BeginPlaybackStream(DEFAULT_PLAYBACK_STARTUP_BUFFER_MS);
+                    audio_service_.BeginPlaybackStream(DEFAULT_PLAYBACK_STARTUP_BUFFER_MS,
+                        cJSON_IsTrue(cJSON_GetObjectItem(root, "local_reply_cue")));
                 }
                 //TTS 音频开始收到时间戳
                 // ESP_LOGI(TAG, "[TIMING] TTS start, ms=%ld", (int32_t)(esp_timer_get_time() / 1000));
@@ -1175,6 +1190,7 @@ void Application::Start() {
                 }
             }
         } else if (strcmp(type->valuestring, "stt") == 0) {
+            const int64_t stt_received_us = esp_timer_get_time();
             auto text = cJSON_GetObjectItem(root, "text");
             if (cJSON_IsString(text)) {
                 // Cloud has produced the transcript: the processing window is
@@ -1265,13 +1281,83 @@ void Application::Start() {
                     barge_in_pending_ = true;
                     ESP_LOGI(TAG, "STT during speaking, wait for tts stop before abort");
                 }
-                Schedule([this, display, message = std::move(stt_display_text), user_barge, tool_echo]() {
-                    if (!tool_echo && !speech_caption_active_.load()) {
+                const auto* turn = cJSON_GetObjectItem(root, "turn_id");
+                const int turn_id = cJSON_IsNumber(turn) ? turn->valueint : -1;
+                const auto* session = cJSON_GetObjectItem(root, "session_id");
+                std::string session_id = cJSON_IsString(session) ? session->valuestring : "-";
+                // Publish before queuing UI work: a timer tick can run first.
+                if (device_state_ == kDeviceStateListening && !tool_echo && !stt_copy.empty()
+                    && (!cJSON_IsString(session) || session_id == protocol_->session_id())) {
+                    listen_activity_pending_.store(true);
+                }
+                const int64_t vad_stop_us = last_local_vad_stop_us_.exchange(0, std::memory_order_relaxed);
+                const int vad_to_stt_ms = vad_stop_us > 0 && vad_stop_us <= stt_received_us
+                    ? static_cast<int>((stt_received_us - vad_stop_us) / 1000) : -1;
+                Schedule([this, display, message = std::move(stt_display_text), user_barge, tool_echo,
+                          stt_received_us, vad_to_stt_ms, turn_id, session_id = std::move(session_id)]() {
+                    const bool show_user_text = !tool_echo && !speech_caption_active_.load();
+                    if (show_user_text) {
                         display->SetChatMessage("user", message.c_str());
+                    }
+                    if (!tool_echo) {
+                        ESP_LOGI(TAG, "[LATENCY] stt session=%s turn=%d vad_to_rx_ms=%d rx_to_ui_ms=%d ui=%d",
+                                 session_id.c_str(), turn_id, vad_to_stt_ms,
+                                 static_cast<int>((esp_timer_get_time() - stt_received_us) / 1000),
+                                 show_user_text);
                     }
                     Board::GetInstance().OnUserSpeechText(message);
                     if (user_barge && device_state_ == kDeviceStateSpeaking) {
                         barge_in_pending_ = true;
+                    }
+                });
+            }
+        } else if (strcmp(type->valuestring, "stt_interim") == 0) {
+            const int64_t interim_received_us = esp_timer_get_time();
+            auto text = cJSON_GetObjectItem(root, "text");
+            if (cJSON_IsString(text)) {
+                const std::string interim_raw = text->valuestring;
+                if (interim_raw.empty() || IsWakeWordOnlyEcho(interim_raw)) {
+                    return;
+                }
+                const auto first = interim_raw.find_first_not_of(" \t\r\n");
+                if (first == std::string::npos || interim_raw[first] == '%') {
+                    return;
+                }
+                std::string interim_display = interim_raw;
+                const uint32_t wake = pending_wake_stt_.load(std::memory_order_acquire);
+                const int64_t now = esp_timer_get_time();
+                const bool in_turn = wake != 0 && wake == wake_epoch_.load() &&
+                    now - last_wake_source_us_.load() < 20000000LL;
+                if (in_turn) {
+                    const auto command = wake_echo::Command(interim_raw, in_turn);
+                    interim_display.assign(command.data(), command.size());
+                    if (interim_display.empty()) {
+                        return;
+                    }
+                }
+                const auto* turn = cJSON_GetObjectItem(root, "turn_id");
+                const int turn_id = cJSON_IsNumber(turn) ? turn->valueint : -1;
+                const auto* session = cJSON_GetObjectItem(root, "session_id");
+                std::string session_id = cJSON_IsString(session) ? session->valuestring : "-";
+                // Publish before queuing UI work: a timer tick can run first.
+                if (device_state_ == kDeviceStateListening && !interim_display.empty()
+                    && (!cJSON_IsString(session) || session_id == protocol_->session_id())) {
+                    listen_activity_pending_.store(true);
+                }
+                Schedule([this, display, message = std::move(interim_display),
+                          interim_received_us, turn_id, session_id = std::move(session_id)]() {
+                    if (device_state_ != kDeviceStateListening ||
+                        speech_caption_active_.load() ||
+                        tts_stream_active_.load(std::memory_order_relaxed)) {
+                        return;
+                    }
+                    display->SetChatMessage("user", message.c_str());
+                    if (turn_id != last_interim_logged_turn_) {
+                        last_interim_logged_turn_ = turn_id;
+                        ESP_LOGI(TAG, "[LATENCY] stt_interim session=%s turn=%d rx_to_ui_ms=%d len=%u",
+                                 session_id.c_str(), turn_id,
+                                 static_cast<int>((esp_timer_get_time() - interim_received_us) / 1000),
+                                 static_cast<unsigned>(message.size()));
                     }
                 });
             }
@@ -1395,6 +1481,10 @@ void Application::EnqueueProtocolTask(std::function<void()> fn) {
 }
 
 void Application::QueueListenStart(bool interrupt) {
+    last_local_vad_stop_us_.store(0, std::memory_order_relaxed);
+    listen_activity_pending_.store(false);
+    listen_grace_deadline_us_ = 0;
+    last_interim_logged_turn_ = -1;
     const uint32_t turn = audio_service_.BeginUplinkTurn(
         listening_mode_ != kListeningModeManualStop);
     const int64_t queued_us = esp_timer_get_time();
@@ -1591,8 +1681,28 @@ void Application::MainEventLoop() {
                 deepsleep_note_activity();
             }
 
-            if (listen_sleep_count_ >= 10) {
-                if (Board::GetInstance().ShouldKeepAudioChannelAlive()) {
+            // Only the main loop owns the idle counters. A short utterance
+            // can be split into many tiny VAD bursts before ASR confirms it.
+            if (device_state_ == kDeviceStateListening && listen_activity_pending_.exchange(false)) {
+                if (listen_sleep_count_ >= 8 || listen_grace_deadline_us_) {
+                    ESP_LOGI(TAG, "Listening timeout reset by speech activity");
+                }
+                listen_sleep_count_ = 0;
+                listen_vad_pause_seconds_ = 0;
+                listen_grace_deadline_us_ = 0;
+            }
+            if (listen_sleep_count_ >= 10 && device_state_ == kDeviceStateListening) {
+                const int64_t now = esp_timer_get_time();
+                const int64_t stopped = last_local_vad_stop_us_.load();
+                // One bounded grace period, so repeated noise cannot renew it.
+                if (!listen_grace_deadline_us_ && (vad_speaking_.load() ||
+                    (stopped > 0 && now - stopped < 3000000LL))) {
+                    listen_grace_deadline_us_ = now + 3000000LL;
+                    ESP_LOGI(TAG, "Listening timeout deferred for ASR (3s)");
+                }
+                if (now < listen_grace_deadline_us_) {
+                    deepsleep_note_activity();
+                } else if (Board::GetInstance().ShouldKeepAudioChannelAlive()) {
                     /* AI 出图等待中：保持会话，避免 goodbye 打断云端 create_ai_image */
                     listen_sleep_count_ = 0;
                     deepsleep_note_activity();
@@ -2013,7 +2123,7 @@ void Application::OnWakeWordDetected() {
         device_state_ != kDeviceStateSpeaking && device_state_ != kDeviceStateListening)) return;
     if (!AcceptWakeSource(epoch, "Wake word", detected_us)) {
         if (device_state_ == kDeviceStateListening || device_state_ == kDeviceStateSpeaking) {
-            audio_service_.EnableSpeakingCommand(true);
+            audio_service_.EnableSpeakingCommand(true, device_state_ == kDeviceStateSpeaking);
         } else if (device_state_ == kDeviceStateIdle) {
             audio_service_.EnableWakeWordDetection(true);
         }
@@ -2700,7 +2810,7 @@ void Application::SetDeviceState(DeviceState state) {
 #if CONFIG_USE_CUSTOM_WAKE_WORD && CONFIG_USE_DEVICE_AEC
                 // 先关掉原始咪头上的唤醒，再用 AEC 之后的声音认「小慧小慧」。
                 if (aec_mode_ == kAecOnDeviceSide) {
-                    audio_service_.EnableSpeakingCommand(true);
+                    audio_service_.EnableSpeakingCommand(true, true);
                 }
 #endif
             }

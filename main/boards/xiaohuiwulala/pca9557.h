@@ -100,6 +100,7 @@ bool pca9557_is_i2c_paused(void);
 void pca9557_set_poll_quiet(bool quiet);
 bool pca9557_is_poll_quiet(void);
 bool pca9557_is_initialized(void);
+bool pca9557_has_fca9555(void);
 esp_err_t pca9557_deinit(void);
 
 /** 设置单个输出引脚电平 */

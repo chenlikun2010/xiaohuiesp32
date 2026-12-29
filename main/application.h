@@ -225,9 +225,11 @@ private:
     int idle_grace_needed_ = 5;
     int idle_grace_count_ = 0;
     int clock_ticks_ = 0;
-    bool vad_speaking_ = false;  //申请一个变量有判断是否在说话
+    std::atomic<bool> vad_speaking_{false};  //申请一个变量有判断是否在说话
     std::atomic<int64_t> vad_speech_started_us_{0};
+    std::atomic<int64_t> last_local_vad_stop_us_{0};
     std::atomic<int> last_vad_speech_ms_{0};
+    int last_interim_logged_turn_ = -1;
     // Local wait music: only for the cloud-processing window after the user
     // stops speaking. It is never started for wake/TTS/other prompts.
     std::atomic<bool> wait_cue_active_{false};
@@ -253,6 +255,8 @@ private:
     void RestartTurnFromWake(uint32_t epoch, const char* source);
     void TryFinishUserWake(uint32_t epoch = 0);
     void ScheduleWakeConnectRetry(uint32_t epoch);
+    std::atomic<bool> listen_activity_pending_{false};
+    int64_t listen_grace_deadline_us_ = 0;
     int  listen_sleep_count_ = 0;// 记录Listen状态的持续时间
     int  listen_vad_pause_seconds_ = 0;
     int  stale_tts_seconds_ = 0;

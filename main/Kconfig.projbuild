@@ -75,6 +75,14 @@ choice BOARD_TYPE
         depends on IDF_TARGET_ESP32S3
 endchoice
 
+config XIAOHUI_ENABLE_ML307_4G
+    bool "Enable ML307 4G on xiaohuiwulala"
+    depends on BOARD_TYPE_XIAOHUI_DEV
+    default y
+    help
+        Disable for Wi-Fi-only hardware. The board starts Wi-Fi directly
+        and enters provisioning if no Wi-Fi credentials are saved.
+
 choice ESP_S3_LCD_EV_Board_Version_TYPE
     depends on BOARD_TYPE_ESP_S3_LCD_EV_Board
     prompt "EV_BOARD Type"

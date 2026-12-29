@@ -134,7 +134,7 @@ public:
      * 播放中只把 AEC 之后的人声送给命令词。不占用咪头输入，语音处理继续跑。
      * 认出「小慧小慧」才回调唤醒，其它话不打断。
      */
-    void EnableSpeakingCommand(bool enable);
+    void EnableSpeakingCommand(bool enable, bool during_reply = false);
     /** 调音量会让回声突然变大。这段时间不要把残差当成「小慧小慧」。 */
     void IgnoreBargeInAfterVolumeChange();
     void EnableVoiceProcessing(bool enable, bool warmup = false);
@@ -170,7 +170,7 @@ public:
 
     bool PushPacketToDecodeQueue(std::unique_ptr<AudioStreamPacket> packet,
                                  bool wait = false, bool local = false);
-    void BeginPlaybackStream(int startup_buffer_ms = 480);
+    void BeginPlaybackStream(int startup_buffer_ms = 480, bool reply_cue = false);
     /** 服务器要放歌等长内容。开播前就把缓冲门槛提到长内容档。 */
     void ArmLongPlayback();
     void EndPlaybackStream();
@@ -273,6 +273,10 @@ private:
     bool LongPlaybackLocked(int64_t now_us) const;
     bool playback_stream_ended_ = true;
     bool playback_started_ = false;
+    // Local PCM cursor, protected by audio_queue_mutex_. Never enters Opus FIFO.
+    size_t cue_source_offset_ = 0;
+    size_t cue_position_ = 0;
+    size_t cue_end_ = 0;
     uint32_t playback_generation_ = 0;
     std::atomic<bool> output_cut_{false};
     std::atomic<bool> output_sealed_{false};

@@ -7,6 +7,8 @@
 
 #include "audio_codec.h"
 
+enum class WakeWordMode { Standby, Listening, ReplyPlayback };
+
 class WakeWord {
 public:
     virtual ~WakeWord() = default;
@@ -17,8 +19,7 @@ public:
     virtual void FeedMono(const std::vector<int16_t>& data) { (void)data; }
     /** 清掉当前识别状态，下一句从头检测。 */
     virtual void Reset() {}
-    /** 播放时只喂 AEC 残差，命令词得分整体偏低，允许换一档门槛。 */
-    virtual void SetPlaybackMode(bool playback) { (void)playback; }
+    virtual void SetDetectionMode(WakeWordMode mode) { (void)mode; }
     virtual void OnWakeWordDetected(std::function<void(const std::string& wake_word)> callback) = 0;
     virtual void Start() = 0;
     virtual void Stop() = 0;

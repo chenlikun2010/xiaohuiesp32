@@ -178,6 +178,7 @@ private:
     bool amp_on_ = false;
 
     void EnsureAmpOn() {
+        if (!pca9557_has_fca9555()) return;
         bool lead = false;
         {
             std::lock_guard<std::mutex> lock(amp_mu_);
@@ -266,6 +267,32 @@ private:
     std::atomic<int64_t> volume_hold_start_us_{0};
     std::atomic<int64_t> volume_last_step_us_{0};
 #endif
+    /** 本次开机是“长按 5 秒切网络模式”主动重启造成的；用于忽略跨复位的按键 */
+    bool boot_from_network_switch_ = false;
+    /** 注册回调时对话键还按着（跨复位那一次）：期间的长按不再触发切模式 */
+    bool cross_reset_press_active_ = false;
+    /** 跨复位按压松手会产生一次单击；先备好吞掉它的标记，用户真正按下时清除 */
+    bool cross_reset_click_pending_ = false;
+    /** 灯键跨复位按压还按着（配网页长按切配网方式那一次）：不再重复切 */
+    bool led_cross_reset_press_active_ = false;
+    /** 灯键跨复位按压松手会产生一次单击：吞掉它，别在复位后误开补光灯 */
+    bool led_cross_reset_click_pending_ = false;
+    /** P15 / POWERENB 拉低，断开电池到 VBAT1。必须先于其它关机动作。 */
+    void ReleaseBatteryLatch(void) {
+#if ENABLE_PCA9557
+        if (!pca9557_is_initialized()) {
+            ESP_LOGW(TAG, "P15 release skipped, expander not ready");
+            return;
+        }
+        /* 先停掉 IO4 维持任务，否则它看到 P15 低会再拉回高。 */
+        power_ctrl_mark_shutdown();
+        s_power_off_guard = kPowerOffGuard;
+        pca9557_indicator_set(false);
+        const esp_err_t err = pca9557_battery_off_confirmed(10);
+        ESP_LOGI(TAG, "P15 POWERENB low: %s", esp_err_to_name(err));
+#endif
+    }
+
 #if ENABLE_ML307_4G
     enum class ActiveNetwork : int {
         Unknown = 0,
@@ -299,16 +326,6 @@ private:
     int wifi_failover_rssi_ = 0;
     /** 已申请但还没被“连上 WiFi”确认的 WiFi 模式 */
     bool wifi_mode_trial_ = false;
-    /** 本次开机是“长按 5 秒切网络模式”主动重启造成的；用于忽略跨复位的按键 */
-    bool boot_from_network_switch_ = false;
-    /** 注册回调时对话键还按着（跨复位那一次）：期间的长按不再触发切模式 */
-    bool cross_reset_press_active_ = false;
-    /** 跨复位按压松手会产生一次单击；先备好吞掉它的标记，用户真正按下时清除 */
-    bool cross_reset_click_pending_ = false;
-    /** 灯键跨复位按压还按着（配网页长按切配网方式那一次）：不再重复切 */
-    bool led_cross_reset_press_active_ = false;
-    /** 灯键跨复位按压松手会产生一次单击：吞掉它，别在复位后误开补光灯 */
-    bool led_cross_reset_click_pending_ = false;
     PreferWifiOrMl307Network prefer_network_;
     std::string ml307_rev_;
     std::string ml307_imei_;
@@ -1819,22 +1836,6 @@ private:
         ESP_LOGI(TAG, "WiFi selected: ML307 flight mode, UART stays awake");
     }
 
-    /** P15 / POWERENB 拉低，断开电池到 VBAT1。必须先于其它关机动作。 */
-    void ReleaseBatteryLatch(void) {
-#if ENABLE_PCA9557
-        if (!pca9557_is_initialized()) {
-            ESP_LOGW(TAG, "P15 release skipped, expander not ready");
-            return;
-        }
-        /* 先停掉 IO4 维持任务，否则它看到 P15 低会再拉回高。 */
-        power_ctrl_mark_shutdown();
-        s_power_off_guard = kPowerOffGuard;
-        pca9557_indicator_set(false);
-        const esp_err_t err = pca9557_battery_off_confirmed(10);
-        ESP_LOGI(TAG, "P15 POWERENB low: %s", esp_err_to_name(err));
-#endif
-    }
-
     /** P16/P17 空闲为低。P17 拉高经三极管把 ML307C 的 PWR_ON/OFF 拉低。
      * 模块已经开机时要按住 3.5s~4s 才会关机。P15 先拉低；插着 USB 时主板还活着，这个键才按得动。 */
     void PowerOffMl307(void) {
@@ -2911,13 +2912,23 @@ private:
         // 初始化液晶屏驱动芯片ST7789
         ESP_LOGD(TAG, "Install LCD driver");
         esp_lcd_panel_dev_config_t panel_config = {};
-        panel_config.reset_gpio_num = GPIO_NUM_NC;
+#if ENABLE_PCA9557
+        // 新版小慧音箱（FCA9555@0x20）的屏复位在 P11，GPIO14 为扩展芯片中断；
+        // 旧版（无 FCA9555@0x20，仅 PCA9557@0x19）的屏硬件复位仍在 GPIO14。
+        const bool use_gpio14_lcd_reset = !pca9557_has_fca9555();
+        panel_config.reset_gpio_num = use_gpio14_lcd_reset ? GPIO_NUM_14 : GPIO_NUM_NC;
+        if (use_gpio14_lcd_reset) {
+            ESP_LOGI(TAG, "FCA9555 not present; fallback LCD hardware reset to GPIO14");
+        }
+#else
+        panel_config.reset_gpio_num = GPIO_NUM_14;
+#endif
         panel_config.rgb_ele_order = LCD_RGB_ELEMENT_ORDER_RGB;
         panel_config.bits_per_pixel = 16;
         ESP_ERROR_CHECK(esp_lcd_new_panel_st7789(panel_io, &panel_config, &panel));
         
 #if ENABLE_PCA9557
-        if (pca9557_lcd_reset() != ESP_OK) {
+        if (!use_gpio14_lcd_reset && pca9557_lcd_reset() != ESP_OK) {
             ESP_LOGW(TAG, "FCA9555 LCD reset pulse failed");
         }
 #endif
@@ -3123,7 +3134,9 @@ private:
        CutCameraPower();
 #if ENABLE_PCA9557
        ReleaseBatteryLatch();
+#if ENABLE_ML307_4G
        PowerOffMl307();
+#endif
        power_ctrl_finish_shutdown();
 #endif
    }
@@ -3253,7 +3266,9 @@ private:
        vTaskDelay(pdMS_TO_TICKS(150));
        CutLightsAndSound();
        ReleaseBatteryLatch();
+#if ENABLE_ML307_4G
        PowerOffMl307();
+#endif
    }
 
 #if ENABLE_TF_CARD

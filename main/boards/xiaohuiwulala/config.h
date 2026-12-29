@@ -4,6 +4,7 @@
 #include <driver/gpio.h>
 #include <driver/spi_common.h>
 #include <driver/uart.h>
+#include <sdkconfig.h>
 
 /*
  * 产品分支外设差异（Git 分支同名）：
@@ -251,7 +252,11 @@
     // "http://mcp.xueai.com.cn/api/print/public/eafc27bb-ba01-4199-b33f-9cf17180b35b/stream"
 
 // ML307C：GPIO43 TX / GPIO44 RX。出厂是自适应波特率，自适应最高只到 115200，手册也建议固定 115200。
+#ifdef CONFIG_XIAOHUI_ENABLE_ML307_4G
 #define ENABLE_ML307_4G          1
+#else
+#define ENABLE_ML307_4G          0
+#endif
 /* 语音键按住这么久 = 4G/WiFi 模式互切，重启生效（没配过网则重启进配网） */
 #define WIFI_MODE_SWITCH_HOLD_MS 5000
 #define ENABLE_AUTO_NETWORK_SWITCH 0
