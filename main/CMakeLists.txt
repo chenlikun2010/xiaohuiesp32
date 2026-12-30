@@ -183,25 +183,10 @@ target_compile_definitions(${COMPONENT_LIB}
                     )
 target_link_libraries(${COMPONENT_LIB} PRIVATE idf::esp_http_server)
 
-# 添加生成规则
-idf_build_get_property(python PYTHON)
-add_custom_command(
-    OUTPUT ${LANG_HEADER}
-    COMMAND ${python} ${PROJECT_DIR}/scripts/gen_lang.py
-            --language "${LANG_DIR}"
-            --output "${LANG_HEADER}"
-    DEPENDS
-        ${LANG_JSON}
-        ${PROJECT_DIR}/scripts/gen_lang.py
-        ${COMMON_SOUNDS}
-        ${LANG_SOUNDS}
-    COMMENT "Generating ${LANG_DIR} language config"
-)
-
-# 强制建立生成依赖
-add_custom_target(lang_header ALL
-    DEPENDS ${LANG_HEADER}
-)
+# 此发行分支直接使用随源码提供的中文语言头文件。
+if(NOT LANG_DIR STREQUAL "zh-CN")
+    message(FATAL_ERROR "This firmware snapshot uses the bundled zh-CN language header.")
+endif()
 
 if(CONFIG_BOARD_TYPE_ESP_HI)
 set(URL "https://github.com/espressif2022/image_player/raw/main/test_apps/test_8bit")

@@ -783,7 +783,7 @@ void Application::Start() {
             }
             time_t current_time = time(NULL);
             time_delta = current_time - vad_true_time;
-            // 说满 2 秒才把 10 秒倒计时清零。短促噪音不能让聆听一直不结束。
+            // 说满 2 秒才把当前轮次的静默倒计时清零。短促噪音不能让聆听一直不结束。
             if (speech_ms >= 2000 && device_state_ == kDeviceStateListening) {
                 listen_activity_pending_.store(true);
             }
@@ -1691,7 +1691,7 @@ void Application::MainEventLoop() {
                 listen_vad_pause_seconds_ = 0;
                 listen_grace_deadline_us_ = 0;
             }
-            if (listen_sleep_count_ >= 10 && device_state_ == kDeviceStateListening) {
+            if (listen_sleep_count_ >= listen_silence_limit_.load() && device_state_ == kDeviceStateListening) {
                 const int64_t now = esp_timer_get_time();
                 const int64_t stopped = last_local_vad_stop_us_.load();
                 // One bounded grace period, so repeated noise cannot renew it.
@@ -2669,6 +2669,8 @@ void Application::SetDeviceState(DeviceState state) {
         audio_service_.EnableSpeakingCommand(false);
     }
     if (state == kDeviceStateListening) {
+        listen_silence_limit_.store(previous_state == kDeviceStateSpeaking
+                                        ? kFollowUpSilenceSeconds : kInitialSilenceSeconds);
         QueueListenStart(false);
         if (!audio_service_.IsAudioProcessorRunning()) {
             audio_service_.EnableVoiceProcessing(true, false);
@@ -3251,6 +3253,7 @@ void Application::PlayWakeAck(uint32_t epoch, const char* source) {
     // First cloud STT after wake can take close to the normal listen timeout.
     accept_downlink_until_us_.store(now + 20 * 1000 * 1000);
     listen_hold_until_us_.store(now + 20 * 1000 * 1000);
+    listen_silence_limit_.store(kInitialSilenceSeconds);
     listen_sleep_count_ = 0;
     listen_vad_pause_seconds_ = 0;
 

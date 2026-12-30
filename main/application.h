@@ -257,7 +257,11 @@ private:
     void ScheduleWakeConnectRetry(uint32_t epoch);
     std::atomic<bool> listen_activity_pending_{false};
     int64_t listen_grace_deadline_us_ = 0;
-    int  listen_sleep_count_ = 0;// 记录Listen状态的持续时间
+    // The wake acknowledgement adds its own 20 s hold before silence counts.
+    static constexpr int kInitialSilenceSeconds = 10;
+    static constexpr int kFollowUpSilenceSeconds = 15;
+    std::atomic<int> listen_silence_limit_{kInitialSilenceSeconds};
+    int  listen_sleep_count_ = 0;
     int  listen_vad_pause_seconds_ = 0;
     int  stale_tts_seconds_ = 0;
     bool timer_task_processing_ = false;  // 定时任务防重入标志
